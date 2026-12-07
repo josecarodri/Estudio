@@ -2015,7 +2015,7 @@ function cmdShorts(args) {
   }
   fs.mkdirSync(path.join(r.entrega, 'shorts'), { recursive: true });
   fs.writeFileSync(path.join(r.entrega, 'shorts', 'shorts.md'), [
-    `# Shorts · ${nombre}`, '', 'Verticales (1080x1920) con subtítulos. Para subirlos: YouTube Studio → Crear → Subir vídeos (al durar 60 s o menos y ser verticales, YouTube los trata como Shorts).', '',
+    `# Shorts · ${nombre}`, '', 'Verticales (1080x1920) con subtítulos. Para subirlos: YouTube Studio → Crear → Subir vídeos (al ser verticales y durar 3 min o menos, YouTube los trata como Shorts; valen también para TikTok e Instagram).', '',
     '| # | En el vídeo final | Dura | De dónde | Empieza | Archivo |', '|---|---|---|---|---|---|', ...lista, '',
   ].join('\n'), 'utf8');
   AU.marcarFase(r, 'shorts-listos', `${lista.length} short(s)`);
