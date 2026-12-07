@@ -365,7 +365,7 @@ mostraría). El pie de la descripción y las etiquetas son del equipo: `"youtube
 
 **Shorts.** `shorts <carpeta>` hace uno vertical (1080x1920) por cada ★ marcada al grabar, con los 40 s de antes
 de la marca y 8 de después, ajustados a frases (o los de `shorts` en el `episodio.json` del episodio:
-`{ "desde", "hasta" }` en minutos del vídeo final, o `{ "frase", "segundos" }`), como mucho 60 s. Sale del montaje
+`{ "desde", "hasta" }` en minutos del vídeo final, o `{ "frase", "segundos" }`), como mucho 90 s. Sale del montaje
 final, con lo ya cortado y disimulado: cada cámara recortada por el centro para llenar el alto (zoom
 alto·(16/9)/ancho = 3,16, medido con melt) y el plano doble con una persona arriba y otra abajo (sin rótulos).
 Encima, con ffmpeg, los subtítulos grabados (ASS: letra gruesa blanca con borde, a dos tercios del alto, encima de

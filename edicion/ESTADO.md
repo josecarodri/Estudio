@@ -43,6 +43,20 @@ Corto a propósito: lo vigente y lo pendiente. El proceso está en el skill `/ep
   con la cámara que tenga imagen ahí (también los 0,2 s del principio). Hace falta `--rehacer` para que un reparto
   ya hecho lo coja (la huella no mira el código).
 
+## Episodio del 2026-11-15 (2026-11-16)
+- **Otra caída por los 4 GB** (página de JC cerrada a las 22:35:42, `jc_camara.mp4` en 4 293 959 192 bytes; retomada a
+  los 7 s). Se unió sola (`jc-2` en 3573,35 s de la llamada; confianza 55/59,9) y Jose dio el labial por bueno en la
+  revisión. El corte de la caída se alargó por texto hasta antes de «Porque sabían que él iba a salir adelante»
+  (59:23 → 59:50) para quitar el «a la hora se te corta siempre». El arreglo en el Estudio sigue pendiente.
+- **Pico −0,4 dBTP otra vez** pese a `MARGEN_AAC_DB` (1 dB): de −22 LUFS a −14 (+8 dB) y un golpe de 10 ms en
+  1:35:05 que el AAC dispara; el resto ≤ −1,3. Jose decidió **dejarlo así** (YouTube y Spotify solo bajan el volumen,
+  inaudible). Si se repite y molesta: más margen solo para picos aislados, o atenuar el instante antes de loudnorm.
+  Para localizarlo: `astats` con `reset` por ventanas de 0,1 s sobre el audio de la entrega.
+- **12 GB del Estudio olvidados en el IndexedDB de Edge** (origen `http://localhost:8080`, perfil Default, 11 158
+  blobs, todos del 2026-11-08, el episodio de las caídas). La limpieza «al volver a abrir el estudio» no los quitó;
+  probablemente los tramos de páginas cerradas (`jc`, `jc-2`) no se reclaman al reabrir. Borrados a mano el
+  2026-11-18 con el episodio ya publicado. Revisarlo junto con el arreglo de los 4 GB.
+
 ## Pendiente
 0. **Primera grabación larga con el PC en WebM**: comprobar que la página de JC pasa de los 58 min sin cerrarse, que
    en `grabaciones/` salen `jc_camara.webm` y `jc_llamada.webm`, y que el latido dice `grabadores=recording+recording`.
