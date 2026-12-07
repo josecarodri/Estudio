@@ -170,6 +170,13 @@ la casilla del enlace dice «Preparando el enlace por internet…» y se rellena
   de grabar: al editar habría que subirlo mucho, y con él el ruido. Se mide la voz de los últimos 20 s (lo que pasa
   claramente del ruido de fondo): «bajo» si lo normal no llega a −32 dBFS. Mientras hablas solo tú, la otra persona
   no cuenta. Queda en el registro (`micro`) y en cada latido.
+- **Micro y cámara recordados**: el micro y la cámara que elijas se recuerdan en ese navegador y se vuelven a pedir
+  al entrar (por id o, si cambió, por el nombre). Si no hay ninguno guardado se pide el predeterminado de Windows
+  (salvo que sea una webcam): Edge, por su cuenta, llegó a dar el micro de la C920 (voz lejana y con eco). La lista no
+  repite los alias «Predeterminado - …» / «Comunicaciones - …». Si el micro en uso es el de una webcam y hay otro
+  conectado, se avisa debajo de «Micrófono» recomendando el predeterminado de Windows o, si es el integrado
+  (Realtek…), uno externo. El nombre del micro y de la cámara queda en el registro (`sala`, `mic_etiqueta` en cada latido) y
+  en `session.json` (`participants.<id>.micro` / `.camara`).
 
 ## Marcas mientras se graba
 

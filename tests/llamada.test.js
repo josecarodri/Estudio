@@ -181,3 +181,65 @@ test('límite de 4 GB del MP4 en Edge/Chrome: se avisa con tiempo, y no en el iP
   assert.strictEqual(L.avisoDeLimite({ ...base, bytes: 3.9 * GB, mp4: false }), '');
   assert.match(L.avisoDeLimite({ mp4: true, chromium: true, bytes: 3.9 * GB, segundos: 0 }), /4 GB\. Cuando/, 'sin ritmo no se dice cuánto queda');
 });
+
+test('micro y cámara de la última vez: por id, o por nombre si el navegador cambió el id', () => {
+  const lista = [
+    { deviceId: 'default', label: 'Predeterminado - Microphone (HD Pro Webcam C920)' },
+    { deviceId: 'w1', label: 'Microphone (HD Pro Webcam C920)' },
+    { deviceId: 'a1', label: 'Microphone (ATR2100x-USB Microphone)' },
+  ];
+  assert.strictEqual(L.dispositivoGuardado({ id: 'a1', etiqueta: 'x' }, lista), 'a1');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'viejo', etiqueta: 'Microphone (ATR2100x-USB Microphone)' }, lista), 'a1');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'viejo', etiqueta: 'Predeterminado - Microphone (ATR2100x-USB Microphone)' }, lista), 'a1');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'default', etiqueta: '' }, lista), null, 'el alias «default» no cuenta: sigue al de Windows');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'viejo', etiqueta: 'Micro desconectado' }, lista), null);
+  assert.strictEqual(L.dispositivoGuardado(null, lista), null);
+  assert.strictEqual(L.dispositivoGuardado({ id: 'a1' }, []), null, 'sin permiso aún no hay lista');
+});
+
+test('micro de webcam: se avisa si hay otro mejor conectado', () => {
+  assert.ok(L.esMicroDeWebcam('Microphone (HD Pro Webcam C920) (046d:08e5)'));
+  assert.ok(L.esMicroDeWebcam('Predeterminado - Micrófono (Logitech BRIO)'));
+  assert.ok(L.esMicroDeWebcam('Microphone (Razer Kiyo)'));
+  assert.ok(!L.esMicroDeWebcam('Microphone (ATR2100x-USB Microphone) (0909:004d)'));
+  assert.ok(!L.esMicroDeWebcam('Microphone (Realtek(R) Audio)'));
+  assert.ok(!L.esMicroDeWebcam('Micrófono del iPad'));
+  const otros = ['Predeterminado - Microphone (HD Pro Webcam C920)', 'Microphone (HD Pro Webcam C920)', 'Microphone (ATR2100x-USB Microphone)'];
+  assert.match(L.avisoDeMicroWebcam('Microphone (HD Pro Webcam C920)', otros), /webcam.*Elige «Microphone \(ATR2100x-USB Microphone\)»/);
+  assert.strictEqual(L.avisoDeMicroWebcam('Microphone (ATR2100x-USB Microphone)', otros), '');
+  assert.strictEqual(L.avisoDeMicroWebcam('Microphone (HD Pro Webcam C920)', ['Microphone (HD Pro Webcam C920)']), '', 'si no hay otro, no se avisa');
+});
+test('micro recomendado: el predeterminado de Windows si no es integrado; si no, uno externo; nunca la webcam', () => {
+  const lista = [
+    'Microphone (HD Pro Webcam C920) (046d:08e5)',
+    'Microphone (Realtek(R) Audio)',
+    'Predeterminado - Microphone (ATR2100x-USB Microphone) (0909:004d)',
+    'Comunicaciones - Microphone (ATR2100x-USB Microphone) (0909:004d)',
+    'Microphone (ATR2100x-USB Microphone) (0909:004d)',
+  ];
+  assert.strictEqual(L.mejorMicro(lista), 'Microphone (ATR2100x-USB Microphone) (0909:004d)');
+  // El caso de la captura: la lista de Edge en el PC. El aviso recomienda el ATR2100x, no el Realtek.
+  assert.match(L.avisoDeMicroWebcam(lista[0], lista), /Elige «Microphone \(ATR2100x-USB Microphone\) \(0909:004d\)»/);
+  // Sin alias de predeterminado: el externo antes que el integrado, en cualquier orden.
+  assert.strictEqual(L.mejorMicro(['Microphone (Realtek(R) Audio)', 'Microphone (Yeti Stereo Microphone)']), 'Microphone (Yeti Stereo Microphone)');
+  // Si el predeterminado es el integrado y hay uno externo, el externo.
+  assert.strictEqual(L.mejorMicro(['Predeterminado - Microphone (Realtek(R) Audio)', 'Microphone (Realtek(R) Audio)', 'Microphone (ATR2100x-USB Microphone)']), 'Microphone (ATR2100x-USB Microphone)');
+  // Solo el integrado: mejor que la webcam.
+  assert.strictEqual(L.mejorMicro(['Microphone (HD Pro Webcam C920)', 'Microphone (Realtek(R) Audio)']), 'Microphone (Realtek(R) Audio)');
+  assert.strictEqual(L.mejorMicro(['Microphone (HD Pro Webcam C920)']), null);
+});
+
+test('primera vez sin nada guardado: el predeterminado de Windows, y la lista sin alias repetidos', () => {
+  const micros = [
+    { deviceId: 'default', label: 'Predeterminado - Microphone (ATR2100x-USB Microphone) (0909:004d)' },
+    { deviceId: 'communications', label: 'Comunicaciones - Microphone (ATR2100x-USB Microphone) (0909:004d)' },
+    { deviceId: 'w1', label: 'Microphone (HD Pro Webcam C920) (046d:08e5)' },
+    { deviceId: 'r1', label: 'Microphone (Realtek(R) Audio)' },
+    { deviceId: 'a1', label: 'Microphone (ATR2100x-USB Microphone) (0909:004d)' },
+  ];
+  assert.strictEqual(L.microPredeterminado(micros), 'a1');
+  assert.strictEqual(L.microPredeterminado([{ deviceId: 'default', label: 'Predeterminado - Microphone (HD Pro Webcam C920)' }, micros[2]]), null, 'si el predeterminado es la webcam, no se fuerza');
+  assert.strictEqual(L.microPredeterminado([{ deviceId: '', label: '' }]), null, 'sin permiso aún no hay nombres');
+  assert.deepStrictEqual(L.sinAlias(micros).map((d) => d.deviceId), ['w1', 'r1', 'a1']);
+  assert.deepStrictEqual(L.sinAlias([micros[0]]).map((d) => d.deviceId), ['default'], 'si solo hay alias, se deja');
+});

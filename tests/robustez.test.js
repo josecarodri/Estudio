@@ -127,6 +127,24 @@ test('una pista que empieza tarde (sin la orden de grabar) se anota en session.j
   }
 });
 
+test('session.json anota con qué micro y cámara grabó cada persona', async () => {
+  const server = await listen();
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const { sesion, ws } = await grabando(base, 'equipo');
+    const equipo = { micro: 'Microphone (ATR2100x-USB Microphone) (0909:004d)', camara: 'HD Pro Webcam C920 (046d:08e5)' };
+    assert.strictEqual((await wav(base, 'equipo', sesion, equipo)).status, 200);
+    // La segunda pista de la misma persona no lo cambia, y un valor que no es texto no se guarda.
+    assert.strictEqual((await wav(base, 'equipo', sesion, { kind: 'camara', mime: 'video/webm', micro: 'otro' })).status, 200);
+    const s = JSON.parse(fs.readFileSync(path.join(process.env.GRABACIONES_DIR, 'equipo', sesion, 'session.json'), 'utf8'));
+    assert.strictEqual(s.participants.aaa.micro, equipo.micro);
+    assert.strictEqual(s.participants.aaa.camara, equipo.camara);
+    ws.close();
+  } finally {
+    server.closeAllConnections(); server.close();
+  }
+});
+
 test('el estado de la grabación de la sala se puede consultar (para quien se perdió la orden)', async () => {
   const server = await listen();
   const base = `http://127.0.0.1:${server.address().port}`;
