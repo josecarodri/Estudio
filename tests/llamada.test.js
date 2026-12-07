@@ -181,3 +181,31 @@ test('límite de 4 GB del MP4 en Edge/Chrome: se avisa con tiempo, y no en el iP
   assert.strictEqual(L.avisoDeLimite({ ...base, bytes: 3.9 * GB, mp4: false }), '');
   assert.match(L.avisoDeLimite({ mp4: true, chromium: true, bytes: 3.9 * GB, segundos: 0 }), /4 GB\. Cuando/, 'sin ritmo no se dice cuánto queda');
 });
+
+test('micro y cámara de la última vez: por id, o por nombre si el navegador cambió el id', () => {
+  const lista = [
+    { deviceId: 'default', label: 'Predeterminado - Microphone (HD Pro Webcam C920)' },
+    { deviceId: 'w1', label: 'Microphone (HD Pro Webcam C920)' },
+    { deviceId: 'a1', label: 'Microphone (ATR2100x-USB Microphone)' },
+  ];
+  assert.strictEqual(L.dispositivoGuardado({ id: 'a1', etiqueta: 'x' }, lista), 'a1');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'viejo', etiqueta: 'Microphone (ATR2100x-USB Microphone)' }, lista), 'a1');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'viejo', etiqueta: 'Predeterminado - Microphone (ATR2100x-USB Microphone)' }, lista), 'a1');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'default', etiqueta: '' }, lista), null, 'el alias «default» no cuenta: sigue al de Windows');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'viejo', etiqueta: 'Micro desconectado' }, lista), null);
+  assert.strictEqual(L.dispositivoGuardado(null, lista), null);
+  assert.strictEqual(L.dispositivoGuardado({ id: 'a1' }, []), null, 'sin permiso aún no hay lista');
+});
+
+test('micro de webcam: se avisa si hay otro mejor conectado', () => {
+  assert.ok(L.esMicroDeWebcam('Microphone (HD Pro Webcam C920) (046d:08e5)'));
+  assert.ok(L.esMicroDeWebcam('Predeterminado - Micrófono (Logitech BRIO)'));
+  assert.ok(L.esMicroDeWebcam('Microphone (Razer Kiyo)'));
+  assert.ok(!L.esMicroDeWebcam('Microphone (ATR2100x-USB Microphone) (0909:004d)'));
+  assert.ok(!L.esMicroDeWebcam('Microphone (Realtek(R) Audio)'));
+  assert.ok(!L.esMicroDeWebcam('Micrófono del iPad'));
+  const otros = ['Predeterminado - Microphone (HD Pro Webcam C920)', 'Microphone (HD Pro Webcam C920)', 'Microphone (ATR2100x-USB Microphone)'];
+  assert.match(L.avisoDeMicroWebcam('Microphone (HD Pro Webcam C920)', otros), /webcam.*Elige «Microphone \(ATR2100x-USB Microphone\)»/);
+  assert.strictEqual(L.avisoDeMicroWebcam('Microphone (ATR2100x-USB Microphone)', otros), '');
+  assert.strictEqual(L.avisoDeMicroWebcam('Microphone (HD Pro Webcam C920)', ['Microphone (HD Pro Webcam C920)']), '', 'si no hay otro, no se avisa');
+});

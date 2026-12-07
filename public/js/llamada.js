@@ -181,6 +181,42 @@
   }
 
   /**
+   * Cuál de los dispositivos (los de `enumerateDevices`, de un tipo) es el que se eligió la última vez.
+   * `guardado`: { id, etiqueta }. Primero por id; si el navegador lo cambió (pasa al reconectar algunos USB o al
+   * borrar datos del sitio), por el nombre, sin el «Predeterminado - » que Edge y Chrome ponen delante. Devuelve el
+   * deviceId, o null si ya no está.
+   */
+  const sinPrefijo = (etiqueta) => String(etiqueta || '').replace(/^(predeterminado|default|comunicaciones|communications)\s*-\s*/i, '').trim();
+  function dispositivoGuardado(guardado, dispositivos) {
+    if (!guardado || !dispositivos || !dispositivos.length) return null;
+    // «default» y «communications» son alias de Windows: siguen al predeterminado, que puede cambiar.
+    const reales = dispositivos.filter((d) => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications');
+    if (guardado.id && reales.some((d) => d.deviceId === guardado.id)) return guardado.id;
+    const nombre = sinPrefijo(guardado.etiqueta);
+    const porNombre = nombre && reales.find((d) => sinPrefijo(d.label) === nombre);
+    return porNombre ? porNombre.deviceId : null;
+  }
+
+  /**
+   * ¿Es el micro de una webcam? Está lejos de la boca y recoge la sala: la voz sale con reverberación (pasó con la
+   * C920 del PC). Por el nombre: «HD Pro Webcam C920», «Logitech BRIO», «Razer Kiyo», «Elgato Facecam»…
+   */
+  function esMicroDeWebcam(etiqueta) {
+    return /webcam|\bcam(era)?\b|c9[0-9]{2}\b|\bbrio\b|\bkiyo\b|facecam|lifecam|c270|c310|streamcam/i.test(sinPrefijo(etiqueta));
+  }
+
+  /**
+   * Aviso si se va a grabar con el micro de una webcam habiendo otro mejor conectado. `elegido`: etiqueta del micro
+   * en uso; `otros`: etiquetas de los demás micros. Devuelve el aviso, o '' si no toca.
+   */
+  function avisoDeMicroWebcam(elegido, otros) {
+    if (!esMicroDeWebcam(elegido)) return '';
+    const mejor = (otros || []).map(sinPrefijo).find((e) => e && e !== sinPrefijo(elegido) && !esMicroDeWebcam(e));
+    if (!mejor) return '';
+    return `⚠ Estás usando el micrófono de la webcam (${sinPrefijo(elegido)}): suena lejano y con eco. Elige «${mejor}» en Micrófono.`;
+  }
+
+  /**
    * Edge y Chrome, grabando en MP4, cierran la página cuando el archivo de una pista llega a 4 GiB (2^32 bytes):
    * a 1080p son unos 58 min, y así se cortaron las grabaciones del 2026-10-03 y del 2026-10-18. Por eso graban en
    * WebM (ver pickMime); este aviso queda para un navegador de esa familia que solo supiera MP4: da tiempo a parar
@@ -200,7 +236,7 @@
   const api = {
     viva, alEntrarOtro, alVolver, ofertaNueva, esDeLlamadaAnterior, ofreceYo, alPedirReinicio, alVigilarLlamada,
     recuperacionVigente, alRecibirGrabacion, esPronto, estadoDelOtro, avisoDeMarca, textoBotonCorte,
-    nivelDelMicro, avisoDeMicro, avisoDeLimite,
+    nivelDelMicro, avisoDeMicro, avisoDeLimite, dispositivoGuardado, esMicroDeWebcam, avisoDeMicroWebcam,
   };
   root.Llamada = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

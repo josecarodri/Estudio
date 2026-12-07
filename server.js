@@ -420,6 +420,10 @@ async function handle(req, res) {
       part.tarde = true;
       slog('grabacion-tarde', { sala: s.room, sesion: s.id, nombre: part.name });
     }
+    // Con qué micro y cámara grabó (el nombre que da el navegador): así se sabe al editar si fue, p. ej., el de la webcam.
+    for (const [campo, valor] of [['micro', m.micro], ['camara', m.camara]]) {
+      if (typeof valor === 'string' && valor.trim() && !part[campo]) part[campo] = valor.trim().slice(0, 120);
+    }
     if (!part.label) {
       const base = slug(part.name, 'persona');
       const used = new Set(Object.values(s.participants).map((p) => p.label).filter(Boolean));

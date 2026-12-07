@@ -96,8 +96,10 @@
       $('#secureWarning').hidden = false;
     }
     $('#btnPreview').addEventListener('click', () => startPreview().catch(showMediaError));
-    $('#camera').addEventListener('change', () => startPreview().catch(showMediaError));
-    $('#mic').addEventListener('change', () => startPreview().catch(showMediaError));
+    // Lo que se elige a mano se recuerda para la próxima vez (el navegador, si no, da su predeterminado, que en el
+    // PC a veces es el micro de la webcam).
+    $('#camera').addEventListener('change', () => startPreview().then(() => guardarDispositivos('cam')).catch(showMediaError));
+    $('#mic').addEventListener('change', () => startPreview().then(() => guardarDispositivos('mic')).catch(showMediaError));
     $('#resolution').addEventListener('change', () => state.localStream && startPreview().catch(showMediaError));
     $('#headphones').addEventListener('change', () => state.localStream && startPreview().catch(showMediaError));
     $('#setupForm').addEventListener('submit', (e) => { e.preventDefault(); join().catch((err) => { console.error(err); toast(err.message, 'error'); }); });
@@ -144,8 +146,14 @@
   async function startPreview() {
     const res = RESOLUTIONS[$('#resolution').value] || RESOLUTIONS['1080'];
     const processing = !$('#headphones').checked;
-    const camId = $('#camera').value;
-    const micId = $('#mic').value;
+    let camId = $('#camera').value;
+    let micId = $('#mic').value;
+    if (!camId || !micId) {
+      // Aún sin lista (primera vista previa): los que se eligieron la última vez, si siguen conectados.
+      const lista = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+      if (!camId) camId = Llamada.dispositivoGuardado(leerGuardado('cam'), lista.filter((d) => d.kind === 'videoinput')) || '';
+      if (!micId) micId = Llamada.dispositivoGuardado(leerGuardado('mic'), lista.filter((d) => d.kind === 'audioinput')) || '';
+    }
     if (state.localStream) state.localStream.getTracks().forEach((t) => t.stop());
     // Como mucho 30 fps: el montaje va a 30, y una cámara a 60 gasta el doble de bits por segundo en
     // fotogramas que luego se tiran (peor calidad por fotograma) y el doble de trabajo al editar.
@@ -200,6 +208,36 @@
     const at = state.localStream?.getAudioTracks()[0];
     fill($('#camera'), 'videoinput', vt?.getSettings().deviceId);
     fill($('#mic'), 'audioinput', at?.getSettings().deviceId);
+    revisarMicroWebcam(devices);
+  }
+
+  /** { id, etiqueta } del micro ('mic') o la cámara ('cam') que se eligió la última vez, o null. */
+  function leerGuardado(tipo) {
+    try { return JSON.parse(localStorage.getItem(`estudio.${tipo}`) || 'null'); } catch { return null; }
+  }
+  /** Recuerda el micro y/o la cámara en uso (los de la vista previa, que son los que de verdad se abrieron). */
+  function guardarDispositivos(...tipos) {
+    const pistas = { mic: state.localStream?.getAudioTracks()[0], cam: state.localStream?.getVideoTracks()[0] };
+    for (const tipo of tipos.length ? tipos : ['mic', 'cam']) {
+      const t = pistas[tipo];
+      if (!t) continue;
+      try { localStorage.setItem(`estudio.${tipo}`, JSON.stringify({ id: t.getSettings().deviceId, etiqueta: t.label })); } catch { /* sin almacenamiento */ }
+    }
+  }
+
+  /** Aviso (y registro) si el micro en uso es el de una webcam habiendo otro mejor. */
+  function revisarMicroWebcam(devices) {
+    const elegido = state.localStream?.getAudioTracks()[0]?.label || '';
+    const otros = devices.filter((d) => d.kind === 'audioinput').map((d) => d.label);
+    const texto = Llamada.avisoDeMicroWebcam(elegido, otros);
+    const aviso = $('#micWebcamAviso');
+    aviso.textContent = texto;
+    aviso.hidden = !texto;
+    if (texto && state.avisadoWebcam !== elegido) {
+      state.avisadoWebcam = elegido;
+      toast(texto, 'warn');
+      Registro.anotar('micro-webcam', { etiqueta: elegido });
+    }
   }
 
   // ------------------------------------------------------------------ audio (WebAudio)
@@ -346,6 +384,7 @@
     $('#btnJoin').disabled = true;
     try {
       if (!state.localStream) await startPreview();
+      guardarDispositivos();
       // Dentro del clic: necesario en iPad. Si un intento anterior de entrar falló a medias, se aprovecha el audio ya montado.
       if (state.audio) await state.ctx.resume(); else await setupAudio();
       const cfg = await fetch('/api/config').then((r) => r.json()).catch(() => null);
@@ -371,7 +410,11 @@
     esperarEnlace();
     updateClock(state.clock);
     Registro.iniciar({ room, peer: state.me.id, nombre: name, latido: latidoDatos });
-    Registro.anotar('sala', { sala: room, nombre: name, dispositivo: state.me.device, resolucion: $('#resolution').value });
+    Registro.anotar('sala', {
+      sala: room, nombre: name, dispositivo: state.me.device, resolucion: $('#resolution').value,
+      micro: state.localStream?.getAudioTracks()[0]?.label, camara: state.localStream?.getVideoTracks()[0]?.label,
+      auriculares: $('#headphones').checked ? 'si' : 'no',
+    });
     connectEvents();
     // Red de seguridad por si se pierde una orden de grabar o de parar (un corte justo entonces), y el
     // estado propio repetido de vez en cuando por si la otra página se perdió el último.
@@ -594,6 +637,7 @@
       cam: v?.readyState,
       cam_apagada: v?.muted,
       mic: a?.readyState,
+      mic_etiqueta: a?.label,
       reloj_rtt_ms: Math.round(state.clock.rtt),
       subidas_pendientes: state.uploaders.filter((u) => !u.finished).length,
       subidas_con_error: state.uploaders.filter((u) => u.error).length,
@@ -843,6 +887,8 @@
     const vs = state.localStream.getVideoTracks()[0].getSettings();
     const base = {
       room: state.room, session: session.id, participant: state.me.id, name: state.me.name, device: state.me.device,
+      // Con qué se grabó, para saberlo al editar (session.json).
+      micro: state.localStream.getAudioTracks()[0]?.label || '', camara: state.localStream.getVideoTracks()[0]?.label || '',
       ...(retomada ? { retomada: true } : tarde ? { tarde: true } : {}),
     };
     const rec = { session, startLocal, recorders: [], worklet: null, canvasTimer: null, stopping: false, tarde };
