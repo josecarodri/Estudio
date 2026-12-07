@@ -152,7 +152,9 @@
       // Aún sin lista (primera vista previa): los que se eligieron la última vez, si siguen conectados.
       const lista = await navigator.mediaDevices.enumerateDevices().catch(() => []);
       if (!camId) camId = Llamada.dispositivoGuardado(leerGuardado('cam'), lista.filter((d) => d.kind === 'videoinput')) || '';
-      if (!micId) micId = Llamada.dispositivoGuardado(leerGuardado('mic'), lista.filter((d) => d.kind === 'audioinput')) || '';
+      const micros = lista.filter((d) => d.kind === 'audioinput');
+      // Si no hay ninguno guardado, el predeterminado de Windows: Edge a veces abre el de la webcam aunque no lo sea.
+      if (!micId) micId = Llamada.dispositivoGuardado(leerGuardado('mic'), micros) || Llamada.microPredeterminado(micros) || '';
     }
     if (state.localStream) state.localStream.getTracks().forEach((t) => t.stop());
     // Como mucho 30 fps: el montaje va a 30, y una cámara a 60 gasta el doble de bits por segundo en
@@ -194,9 +196,14 @@
   async function fillDevices() {
     const devices = await navigator.mediaDevices.enumerateDevices();
     const fill = (sel, kind, current) => {
-      const prev = sel.value || current;
+      // Sin los alias «Predeterminado - …» / «Comunicaciones - …»: repiten un micro de la lista. Si el que está
+      // abierto es un alias, se marca el micro real al que apunta.
+      const lista = Llamada.sinAlias(devices.filter((d) => d.kind === kind));
+      const abierto = devices.find((d) => d.kind === kind && d.deviceId === (sel.value || current));
+      const prev = !abierto || lista.includes(abierto) ? (sel.value || current)
+        : Llamada.dispositivoGuardado({ etiqueta: abierto.label }, lista) || (sel.value || current);
       sel.innerHTML = '';
-      devices.filter((d) => d.kind === kind).forEach((d, i) => {
+      lista.forEach((d, i) => {
         const o = document.createElement('option');
         o.value = d.deviceId;
         o.textContent = d.label || `${kind === 'videoinput' ? 'Cámara' : 'Micrófono'} ${i + 1}`;

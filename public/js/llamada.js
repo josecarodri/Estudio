@@ -205,13 +205,48 @@
     return /webcam|\bcam(era)?\b|c9[0-9]{2}\b|\bbrio\b|\bkiyo\b|facecam|lifecam|c270|c310|streamcam/i.test(sinPrefijo(etiqueta));
   }
 
+  /** ¿Es el micro integrado del PC (el de la placa o el del portátil)? Funciona, pero peor que uno de verdad. */
+  function esMicroIntegrado(etiqueta) {
+    return /realtek|high definition audio|integrad|internal|built-in|\barray\b|conexant|intel.*(smart|sst)/i.test(sinPrefijo(etiqueta));
+  }
+
+  /**
+   * El micro que conviene de una lista de etiquetas (las de `enumerateDevices`, con sus alias «Predeterminado - …»).
+   * Nunca el de una webcam. Primero el predeterminado de Windows, si no es integrado; si no, uno que no sea integrado
+   * (USB, XLR…); y si no, el integrado. Devuelve la etiqueta sin prefijo, o null.
+   */
+  function mejorMicro(etiquetas) {
+    const todas = (etiquetas || []).filter(Boolean);
+    const predeterminado = todas.find((e) => /^(predeterminado|default)\s*-/i.test(e));
+    const reales = [...new Set(todas.map(sinPrefijo))].filter((e) => e && !esMicroDeWebcam(e));
+    if (predeterminado && reales.includes(sinPrefijo(predeterminado)) && !esMicroIntegrado(predeterminado)) return sinPrefijo(predeterminado);
+    return reales.find((e) => !esMicroIntegrado(e)) || reales[0] || null;
+  }
+
+  /**
+   * Para la primera vez (nada guardado): el deviceId real del predeterminado de Windows, si no es el de una webcam.
+   * Edge a veces abre otro (la C920) aunque Windows tenga el ATR2100x como predeterminado. `dispositivos`: los
+   * micros de `enumerateDevices`. Devuelve el deviceId o null.
+   */
+  function microPredeterminado(dispositivos) {
+    const alias = (dispositivos || []).find((d) => d.deviceId === 'default' && d.label);
+    if (!alias || esMicroDeWebcam(alias.label)) return null;
+    return dispositivoGuardado({ etiqueta: alias.label }, dispositivos);
+  }
+
+  /** Quita de la lista los alias «Predeterminado - …» y «Comunicaciones - …»: repiten un micro que ya está. */
+  function sinAlias(dispositivos) {
+    const reales = (dispositivos || []).filter((d) => d.deviceId !== 'default' && d.deviceId !== 'communications');
+    return reales.length ? reales : (dispositivos || []);
+  }
+
   /**
    * Aviso si se va a grabar con el micro de una webcam habiendo otro mejor conectado. `elegido`: etiqueta del micro
    * en uso; `otros`: etiquetas de los demás micros. Devuelve el aviso, o '' si no toca.
    */
   function avisoDeMicroWebcam(elegido, otros) {
     if (!esMicroDeWebcam(elegido)) return '';
-    const mejor = (otros || []).map(sinPrefijo).find((e) => e && e !== sinPrefijo(elegido) && !esMicroDeWebcam(e));
+    const mejor = mejorMicro((otros || []).filter((e) => sinPrefijo(e) !== sinPrefijo(elegido)));
     if (!mejor) return '';
     return `⚠ Estás usando el micrófono de la webcam (${sinPrefijo(elegido)}): suena lejano y con eco. Elige «${mejor}» en Micrófono.`;
   }
@@ -237,6 +272,7 @@
     viva, alEntrarOtro, alVolver, ofertaNueva, esDeLlamadaAnterior, ofreceYo, alPedirReinicio, alVigilarLlamada,
     recuperacionVigente, alRecibirGrabacion, esPronto, estadoDelOtro, avisoDeMarca, textoBotonCorte,
     nivelDelMicro, avisoDeMicro, avisoDeLimite, dispositivoGuardado, esMicroDeWebcam, avisoDeMicroWebcam,
+    esMicroIntegrado, mejorMicro, microPredeterminado, sinAlias,
   };
   root.Llamada = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
