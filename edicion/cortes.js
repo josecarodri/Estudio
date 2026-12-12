@@ -664,7 +664,16 @@ function insertarTramo(recipe, tramo, pos, prefijo) {
   return out;
 }
 
+// Las posiciones se expresan en el reloj original. Aplicar de derecha a
+// izquierda evita que un inserto mueva los siguientes. En empate respeta el orden de entrada.
+function insertarEnOriginal(receta, original, cortes, insertados) {
+  const plan = insertados.map((ins, i) => ({ ins, i, pos: posicionTrasCortes(original, cortes, ins.antes) }));
+  plan.sort((a, b) => b.pos - a.pos || b.i - a.i);
+  return plan.reduce((r, x) => insertarTramo(r, x.ins.tramo, x.pos, ''), receta);
+}
+
 module.exports = {
+  insertarEnOriginal,
   personaDeClip,
   disimularSaltos,
   cubrirCamaras,

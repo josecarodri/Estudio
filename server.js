@@ -439,6 +439,9 @@ async function handle(req, res) {
     const file = path.join(s.dir, fileName);
     const progressFile = path.join(s.dir, `.${fileName}.seq`);
     let t = tracks.get(key);
+    if (s.tracks[trackId] && s.tracks[trackId].file !== fileName) {
+      return json(res, 409, { error: 'Cambió el formato de la pista. Conservá la copia local.' });
+    }
     if (!t && fs.existsSync(file) && fs.existsSync(progressFile)) {
       // El servidor se reinició a mitad de grabación: se continúa donde se quedó.
       const p = JSON.parse(fs.readFileSync(progressFile, 'utf8'));
@@ -447,6 +450,10 @@ async function handle(req, res) {
       // llegar otra vez: se quita para que no quede duplicado.
       const esperado = cabecera(t) + p.bytes;
       const tam = fs.statSync(file).size;
+      if (!Number.isSafeInteger(p.bytes) || p.bytes < 0 || !Number.isSafeInteger(p.nextSeq) || p.nextSeq < 0 ||
+          tam < esperado || (s.tracks[trackId]?.complete && tam !== esperado)) {
+        return json(res, 409, { error: 'El archivo no coincide con el progreso guardado. Conservá la copia local.' });
+      }
       if (tam > esperado) {
         slog('pista-recortada', { sala: s.room, sesion: s.id, archivo: fileName, sobraban_bytes: tam - esperado });
         fs.truncateSync(file, esperado);
@@ -454,10 +461,18 @@ async function handle(req, res) {
       tracks.set(key, t);
     }
     if (!t) {
+      if (fs.existsSync(progressFile) || s.tracks[trackId]?.complete ||
+          (fs.existsSync(file) && fs.statSync(file).size > (ext === 'wav' ? 44 : 0))) {
+        return json(res, 409, { error: 'Falta el archivo o su registro de progreso. Se conserva lo existente.' });
+      }
       if (ext === 'wav') fs.writeFileSync(file, wavHeader(m.sampleRate || 48000, m.channels || 1, 0));
       else fs.writeFileSync(file, Buffer.alloc(0));
       t = { file, progressFile, nextSeq: 0, bytes: 0, ext };
       tracks.set(key, t);
+    }
+    if (s.tracks[trackId]?.complete) {
+      t.closed = true;
+      return json(res, 200, { track: trackId, file: fileName, nextSeq: t.nextSeq, bytes: t.bytes });
     }
     s.tracks[trackId] = {
       ...(s.tracks[trackId] || {}),
@@ -467,7 +482,7 @@ async function handle(req, res) {
       complete: false,
     };
     saveSession(s);
-    return json(res, 200, { track: trackId, file: fileName, nextSeq: t.nextSeq });
+    return json(res, 200, { track: trackId, file: fileName, nextSeq: t.nextSeq, bytes: t.bytes });
   }
 
   // PUT /api/upload?room&session&track&seq — un trozo de grabación (en orden)
@@ -481,6 +496,7 @@ async function handle(req, res) {
     if (decision === 'invalid') { req.resume(); return json(res, 400, { error: 'seq no válido' }); }
     if (decision === 'gap') { req.resume(); return json(res, 409, { error: 'Falta un trozo anterior', expected: t.nextSeq }); }
     const body = await readBody(req);
+    if (!body.length) return json(res, 400, { error: 'Trozo vacío' });
     if (decision === 'duplicate') return json(res, 200, { ok: true, duplicate: true, nextSeq: t.nextSeq });
     // Serializa escrituras de la misma pista. La decisión se vuelve a tomar dentro: mientras llegaba
     // este cuerpo pudo llegar y guardarse el mismo trozo por otro envío (dos pestañas, un reintento),
@@ -491,7 +507,9 @@ async function handle(req, res) {
     const turno = (t.writing || Promise.resolve()).catch(() => {}).then(async () => {
       const ahora = chunkDecision(t.nextSeq, seq);
       if (ahora !== 'append') return ahora;
+      if (t.closed) return 'closed';
       const antes = cabecera(t) + t.bytes;
+      if ((await fs.promises.stat(t.file)).size < antes) return 'short';
       const progreso = { nextSeq: t.nextSeq + 1, bytes: t.bytes + body.length };
       try {
         // Si un fallo anterior dejó algo de más y no se pudo quitar, se quita ahora (si no, quedaría repetido).
@@ -512,6 +530,7 @@ async function handle(req, res) {
     });
     t.writing = turno;
     const hecho = await turno;
+    if (hecho === 'closed' || hecho === 'short') return json(res, 409, { error: 'Pista cerrada o truncada. Conservá la copia local.' });
     if (hecho === 'duplicate') return json(res, 200, { ok: true, duplicate: true, nextSeq: t.nextSeq });
     if (hecho === 'gap') return json(res, 409, { error: 'Falta un trozo anterior', expected: t.nextSeq });
     return json(res, 200, { ok: true, nextSeq: t.nextSeq, bytes: t.bytes });
@@ -536,23 +555,39 @@ async function handle(req, res) {
     const s = loadSession(slug(m.room, 'sala'), String(m.session || ''));
     if (!s || !s.tracks[m.track]) return json(res, 404, { error: 'Pista desconocida' });
     const t = tracks.get(`${s.room}/${s.id}/${m.track}`);
-    if (t) {
-      await (t.writing || Promise.resolve()).catch(() => {});
-      if (t.nextSeq < m.chunks) return json(res, 409, { error: 'Faltan trozos', expected: t.nextSeq });
-      if (t.ext === 'wav') fixWavHeader(t.file);
+    // Después de reiniciar, el registro reconstruye la pista desde su .seq.
+    if (!t) return json(res, 404, { error: 'Hay que volver a registrar la pista' });
+    if (!Number.isSafeInteger(m.chunks) || m.chunks <= 0) return json(res, 400, { error: 'No hay fragmentos válidos' });
+    // Esperar también a los envíos que hayan entrado durante la espera.
+    let turno;
+    do {
+      turno = t.writing;
+      if (turno) await turno.catch(() => {});
+    } while (turno !== t.writing);
+    if (t.nextSeq < m.chunks) return json(res, 409, { error: 'Faltan trozos', expected: t.nextSeq });
+    const bytes = fs.statSync(t.file).size;
+    const progreso = JSON.parse(fs.readFileSync(t.progressFile, 'utf8'));
+    if (t.nextSeq !== m.chunks || progreso.nextSeq !== t.nextSeq || progreso.bytes !== t.bytes ||
+        bytes !== cabecera(t) + t.bytes || (m.bytesTotal !== undefined && m.bytesTotal !== t.bytes)) {
+      return json(res, 409, { error: 'No coinciden los fragmentos o el tamaño. Conservá la copia local.' });
     }
-    Object.assign(s.tracks[m.track], {
+    if (t.closed) return json(res, 200, { ok: true, track: s.tracks[m.track] });
+    if (t.ext === 'wav') fixWavHeader(t.file);
+    const previa = s.tracks[m.track];
+    s.tracks[m.track] = {
+      ...previa,
       complete: true,
       chunks: m.chunks,
-      bytes: t ? fs.statSync(t.file).size : null,
+      bytes,
       startedAtServer: m.startedAtServer ?? s.tracks[m.track].startedAtServer ?? null,
       endedAtServer: m.endedAtServer ?? null,
       beepOffsetSec: m.beepOffsetSec ?? null,
       endBeepOffsetSec: m.endBeepOffsetSec ?? null,
       clockRttMs: m.clockRttMs ?? null,
       userAgent: String(m.userAgent || '').slice(0, 300),
-    });
-    saveSession(s);
+    };
+    try { saveSession(s); } catch (err) { s.tracks[m.track] = previa; throw err; }
+    t.closed = true;
     return json(res, 200, { ok: true, track: s.tracks[m.track] });
   }
 

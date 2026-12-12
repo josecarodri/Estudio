@@ -94,3 +94,17 @@ test('copia con todo en el dispositivo: el archivo entero, como siempre', async 
   assert.strictEqual(c.aviso, undefined);
   assert.deepStrictEqual(await bytes(c.blob), Buffer.concat(TROZOS));
 });
+
+test('un Blob grande se reparte en bloques sin intercalar el siguiente', async () => {
+  const { TrackUploader, servidor } = cargar();
+  const u = new TrackUploader({ room: 'dtp', session: 's', participant: 'p1', kind: 'camara' });
+  const tam = 8 * 1024 * 1024;
+  const primero = u.push(new Blob([Buffer.alloc(tam + 15)]));
+  const segundo = u.push(new Blob([Buffer.alloc(200)]));
+  await Promise.all([primero, segundo]);
+  await hasta(() => u.acked === 3);
+  assert.deepEqual([...u.sizes.values()], [tam, 15, 200]);
+  assert.deepEqual(servidor.subidos, [0, 1, 2]);
+  assert.equal(u.bytesAcked, tam + 215);
+  assert.equal(u.sinRespaldo, true);
+});

@@ -269,14 +269,18 @@ function descubrirSesionesEstudio(carpeta, horas) {
 
 /*
  * Edge y Chrome graban la cámara y la llamada en WebM (en MP4 la página se les cierra al llegar a 4 GB). Ese WebM
- * no dice cuánto dura ni tiene índice, y así no se puede montar: se pasa a MP4 sin recodificar (lo que tarda una
- * copia; la imagen y el sonido son los mismos, bit a bit). Devuelve { salida } o { error }.
+ * no dice cuánto dura ni tiene índice, y así no se puede montar: se copia a MP4 salvo el vídeo VP8, que requiere H.264. Devuelve { salida } o { error }.
  */
 // Las copias de rescate («….resto-123.webm») no: se juntan byte a byte con su WebM antes de importar.
 const ES_WEBM_DE_VIDEO = /_(camara|llamada)\.webm$/i;
 function webmAMp4(origen, salida) {
   const tmp = `${salida}.haciendo.mp4`;
-  const res = spawnSync('ffmpeg', ['-v', 'error', '-y', '-i', origen, '-map', '0', '-c', 'copy', tmp],
+  const codec = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries',
+    'stream=codec_name', '-of', 'csv=p=0', origen], { encoding: 'utf8', timeout: 30000 });
+  const vp8 = codec.stdout?.trim() === 'vp8';
+  const video = vp8 ? ['-c:v', 'libx264', '-crf', '16', '-preset', 'fast', '-fps_mode', 'passthrough'] : [];
+  if (vp8) console.log(`  ${path.basename(origen)} usa VP8. Se convierte a H.264 y se conserva el audio.`);
+  const res = spawnSync('ffmpeg', ['-v', 'error', '-y', '-i', origen, '-map', '0', '-c', 'copy', ...video, tmp],
     { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   if (res.error || res.status !== 0) {
     fs.rmSync(tmp, { force: true });

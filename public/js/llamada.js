@@ -268,7 +268,28 @@
       + 'Cuando puedan, pulsen Detener y vuelvan a Grabar: al editar se une como otra parte.';
   }
 
+  // Medir la producción local, independiente del ritmo de subida y del
+  // nivel de voz. Un micro silenciado sigue generando muestras válidas.
+  function saludGrabacion({ ahora, inicio, audio, micro, camara, ultimoPCM, videos, fallo }) {
+    if (fallo) return 'fallo al iniciar';
+    if (ahora < inicio) return 'preparando';
+    if (audio !== 'running') return 'audio suspendido';
+    if (!micro || micro.readyState !== 'live' || micro.muted) return 'micro sin señal';
+    if (!camara || camara.readyState !== 'live' || camara.muted) return 'cámara sin señal';
+    if (!videos.length) return 'sin grabador';
+    const esperando = ahora - inicio < 6000;
+    if (ultimoPCM == null || ahora - ultimoPCM > 3000) return esperando && ultimoPCM == null ? 'comprobando' : 'sin datos WAV';
+    for (const v of videos) {
+      if (v.error) return 'error de ' + v.tipo;
+      if (!v.activo || v.ultimo == null || ahora - v.ultimo > 6000) {
+        return esperando && v.ultimo == null ? 'comprobando' : 'sin datos de ' + v.tipo;
+      }
+    }
+    return null;
+  }
+
   const api = {
+    saludGrabacion,
     viva, alEntrarOtro, alVolver, ofertaNueva, esDeLlamadaAnterior, ofreceYo, alPedirReinicio, alVigilarLlamada,
     recuperacionVigente, alRecibirGrabacion, esPronto, estadoDelOtro, avisoDeMarca, textoBotonCorte,
     nivelDelMicro, avisoDeMicro, avisoDeLimite, dispositivoGuardado, esMicroDeWebcam, avisoDeMicroWebcam,

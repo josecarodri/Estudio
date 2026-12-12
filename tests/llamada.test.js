@@ -243,3 +243,18 @@ test('primera vez sin nada guardado: el predeterminado de Windows, y la lista si
   assert.deepStrictEqual(L.sinAlias(micros).map((d) => d.deviceId), ['w1', 'r1', 'a1']);
   assert.deepStrictEqual(L.sinAlias([micros[0]]).map((d) => d.deviceId), ['default'], 'si solo hay alias, se deja');
 });
+test('REC exige muestras WAV y datos recientes de cada grabador', () => {
+  const pista = { readyState: 'live', muted: false };
+  const v = { tipo: 'cámara', activo: true, ultimo: 19950 };
+  const normal = { ahora: 20000, inicio: 0, audio: 'running', micro: pista, camara: pista, ultimoPCM: 19999, videos: [v] };
+  const salud = cambios => L.saludGrabacion({ ...normal, ...cambios });
+  assert.equal(salud({}), null);
+  assert.equal(salud({ inicio: 19000, ultimoPCM: null }), 'comprobando');
+  assert.equal(salud({ ultimoPCM: 1000 }), 'sin datos WAV');
+  assert.equal(salud({ micro: { ...pista, muted: true } }), 'micro sin señal');
+  assert.equal(salud({ camara: { readyState: 'ended' } }), 'cámara sin señal');
+  assert.equal(salud({ audio: 'suspended' }), 'audio suspendido');
+  assert.equal(salud({ videos: [v, { ...v, tipo: 'llamada', ultimo: 500 }] }), 'sin datos de llamada');
+  assert.equal(salud({ videos: [{ ...v, activo: false }] }), 'sin datos de cámara');
+  assert.equal(salud({ videos: [{ ...v, error: true }] }), 'error de cámara');
+});

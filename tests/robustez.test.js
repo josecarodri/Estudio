@@ -316,3 +316,31 @@ test('una grabación abandonada hace rato no se recupera, y un session.json ileg
     assert.ok(ids.includes('2026-01-01_10-00-00') && !ids.includes('2026-01-02_10-00-00'));
   } finally { s.parar(); }
 });
+
+test('cierre verifica bytes, secuencia y disco y admite repetir la confirmación', async () => {
+  const server = await listen();
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const { sesion, ws } = await grabando(base, 'cierre');
+    const reg = await wav(base, 'cierre', sesion);
+    const subir = seq => fetch(`${base}/api/upload?room=cierre&session=${sesion}&track=aaa-audio&seq=${seq}`,
+      { method: 'PUT', body: Buffer.alloc(100) });
+    const fin = (chunks, bytesTotal) => post(base, '/api/tracks/finish',
+      { room: 'cierre', session: sesion, track: 'aaa-audio', chunks, bytesTotal });
+    assert.equal((await fin(0, 0)).status, 400);
+    assert.equal((await subir(0)).status, 200);
+    assert.equal((await subir(1)).status, 200);
+    assert.equal((await fin(1, 100)).status, 409);
+    assert.equal((await fin(2, 199)).status, 409);
+    const file = path.join(process.env.GRABACIONES_DIR, 'cierre', sesion, reg.json.file);
+    fs.appendFileSync(file, Buffer.alloc(2));
+    assert.equal((await fin(2, 200)).status, 409);
+    fs.truncateSync(file, 244);
+    assert.equal((await fin(2, 200)).status, 200);
+    await wav(base, 'cierre', sesion);
+    assert.equal((await fin(2, 200)).status, 200);
+    assert.equal((await subir(2)).status, 409);
+    assert.equal(fs.statSync(file).size, 244);
+    ws.close();
+  } finally { server.closeAllConnections(); server.close(); }
+});

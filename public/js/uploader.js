@@ -3,6 +3,7 @@
 (function () {
   'use strict';
 
+  const MAX_BLOQUE = 8 * 1024 * 1024;
   const DB_NAME = 'estudio-grabaciones';
   let dbPromise = null;
 
@@ -63,8 +64,12 @@
     }
 
     async _saveMeta() {
+      try { await this._persistir(); } catch { this.sinRespaldo = true; }
+    }
+
+    async _persistir() {
       const db = await openDb();
-      if (!db) return;
+      if (!db) { this.sinRespaldo = true; return; }
       await tx(db, 'tracks', 'readwrite', (s) => s.put({
         key: this.key, info: this.info, count: this.count, acked: this.acked,
         bytesTotal: this.bytesTotal, finishInfo: this.finishInfo, finished: this.finished, updatedAt: Date.now(),
@@ -73,7 +78,7 @@
 
     async start() {
       await this._saveMeta();
-      this._register().catch(() => {});
+      this.registro = this._register().catch(() => {}).finally(() => { this.registro = null; });
     }
 
     async _register() {
@@ -82,21 +87,37 @@
       });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
       const j = await r.json();
-      this.acked = Math.max(this.acked, j.nextSeq);
+      if (!Number.isSafeInteger(j.nextSeq) || j.nextSeq < 0 || j.nextSeq > this.count) {
+        throw Object.assign(new Error('El progreso del servidor no coincide con esta copia'), { fatal: true });
+      }
+      this.acked = j.nextSeq;
+      if (Number.isSafeInteger(j.bytes)) this.bytesAcked = j.bytes;
       this._registered = true;
     }
 
     /** Añade un trozo (Blob). Se guarda primero en el dispositivo y luego se sube. */
     async push(blob) {
       if (!blob || !blob.size) return;
+      // Reservar todas las secuencias antes del primer await, incluso si
+      // llega el evento de fin o el siguiente Blob durante la escritura.
+      const pendientes = [];
+      for (let i = 0; i < blob.size; i += MAX_BLOQUE) {
+        pendientes.push(this._guardarBloque(blob.size <= MAX_BLOQUE ? blob : blob.slice(i, i + MAX_BLOQUE)));
+      }
+      await Promise.all(pendientes);
+    }
+
+    async _guardarBloque(blob) {
       const seq = this.count++;
       this.bytesTotal += blob.size;
       this.sizes.set(seq, blob.size);
+      this.memory.set(seq, blob);
       const db = await openDb();
       if (db) {
         try { await tx(db, 'chunks', 'readwrite', (s) => s.put(blob, chunkKey(this.key, seq))); }
-        catch { this.memory.set(seq, blob); }          // p. ej. cuota llena: se mantiene en memoria
-      } else this.memory.set(seq, blob);
+        catch { this.sinRespaldo = true; }
+        if (!this.sinRespaldo) this.memory.delete(seq);
+      } else this.sinRespaldo = true;
       this._saveMeta().catch(() => {});
       this._kick();
     }
@@ -131,6 +152,7 @@
       let delay = 1000;
       while (this.acked < this.count || (this.finishInfo && !this.finished) || (this.inicio !== undefined && !this._inicioEnviado)) {
         try {
+          if (this.registro) await this.registro;
           if (!this._registered) await this._register();
           if (this.inicio !== undefined && !this._inicioEnviado) {
             const r = await fetch('/api/tracks/start', {
@@ -150,7 +172,7 @@
             const r = await fetch(`/api/upload?${q}`, { method: 'PUT', body: blob });
             const j = await r.json().catch(() => ({}));
             if (r.status === 404) { this._registered = false; throw new Error('El servidor no reconoce la pista'); }
-            if (r.status === 409) {
+            if (r.status === 409 && Number.isSafeInteger(j.expected) && j.expected >= 0) {
               // El servidor espera otro trozo (p. ej. tras un reinicio): se continúa desde ahí.
               if (j.expected > this.count) throw Object.assign(new Error('Estado inconsistente con el servidor'), { fatal: true });
               this.acked = j.expected;
@@ -165,11 +187,13 @@
           } else {
             const r = await fetch('/api/tracks/finish', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ room: this.info.room, session: this.info.session, track: this.trackId, chunks: this.count, ...this.finishInfo }),
+              body: JSON.stringify({ room: this.info.room, session: this.info.session, track: this.trackId, chunks: this.count, bytesTotal: this.bytesTotal, ...this.finishInfo }),
             });
             const j = await r.json().catch(() => ({}));
-            if (r.status === 409 && Number.isInteger(j.expected)) { this.acked = j.expected; continue; }
+            if (r.status === 404) { this._registered = false; throw new Error('Volviendo a registrar la pista'); }
+            if (r.status === 409 && Number.isSafeInteger(j.expected) && j.expected >= 0 && j.expected < this.count) { this.acked = j.expected; continue; }
             if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+            if (j.ok !== true) throw new Error('No se confirmó el cierre de la pista');
             this.finished = true;
           }
           this.error = '';

@@ -575,7 +575,12 @@
         setRemote(null);
       },
       signal: onSignal,
-      status: (d) => { state.remoteStatus = d.status; renderRemoteStatus(); },
+      status: (d) => {
+        if (d.from !== state.remote?.id) return;
+        state.remoteStatus = d.status;
+        state.remoteStatusAt = localNow();
+        renderRemoteStatus();
+      },
       'record-start': (d) => {
         aplicarMarcas(d);
         // Si esta página seguía grabando una sesión anterior (se perdió su parada), la cierra y empieza la nueva.
@@ -833,6 +838,7 @@
   }
 
   function setRemote(peer) {
+    if (peer?.id !== state.remote?.id) state.remoteStatus = null;
     state.remote = peer;
     $('#remoteName').textContent = peer ? `${peer.name}${peer.device ? ` · ${peer.device}` : ''}` : '';
     $('#waiting').hidden = !!peer;
@@ -907,6 +913,21 @@
     Registro.anotar('grabacion-inicio', { sesion: session.id, resolucion: `${vs.width}x${vs.height}`, fps: vs.frameRate, tarde, retomada });
     requestWakeLock();
     setRecordingUi('armed');
+    try {
+      await prepararGrabadores(rec, base, vs, res, beepLocal);
+    } catch (err) {
+      rec.fallo = true;
+      Registro.anotar('error', { mensaje: String(err.message) });
+      if (state.rec === rec && !rec.stopping) {
+        setRecordingUi('recording'); // conservar el botón de parada
+        timerLoop();
+      }
+      throw err;
+    }
+  }
+
+  async function prepararGrabadores(rec, base, vs, res, beepLocal) {
+    const { session, startLocal, tarde } = rec;
 
     // 1) Cámara + micrófono en alta calidad
     const camStream = new MediaStream([state.localStream.getVideoTracks()[0], state.audio.recDest.stream.getAudioTracks()[0]]);
@@ -925,6 +946,7 @@
     rec.worklet = pcm;
     node.port.onmessage = (e) => onPcmMessage(pcm, e.data);
     await wav.start();
+    if (state.rec !== rec || rec.stopping) return;
     const startCtx = ctxTimeFor(startLocal);
     pcm.startCtx = startCtx;
     node.port.postMessage({ cmd: 'start', at: startCtx });
@@ -944,6 +966,7 @@
     }
 
     for (const r of rec.recorders) await r.uploader.start();
+    if (state.rec !== rec || rec.stopping) return;
 
     // Claqueta digital: pitido de 1 kHz en todas las grabaciones a la misma hora del servidor.
     if (!tarde) scheduleBeep(ctxTimeFor(beepLocal));
@@ -953,9 +976,15 @@
     if (wait < 0 && !tarde) toast('La orden de grabar llegó tarde; se sincronizará con el pitido.', 'warn');
     if (!tarde) countdown(startLocal);
     setTimeout(() => {
+      if (state.rec !== rec || rec.stopping) return;
       for (const r of rec.recorders) {
         r.startedAtServer = serverNow();
-        r.recorder.start(1000);
+        try { r.recorder.start(1000); } catch (err) {
+          r.error = true;
+          Registro.anotar('error', { mensaje: String(err.message), pista: r.info.kind });
+          toast(`No se pudo iniciar ${r.info.kind}. Revisá la grabación.`, 'error');
+          continue;
+        }
         r.uploader.anotarInicio(r.startedAtServer);   // queda en el servidor aunque esta página muera
       }
       setRecordingUi('recording');
@@ -974,6 +1003,7 @@
     }
     const r = { recorder, uploader, info, startedAtServer: null, endedAtServer: null, beepAt: state.rec.session.beepAt };
     recorder.ondataavailable = (e) => {
+      if (e.data.size) r.ultimo = localNow();
       if (!info.mime && e.data.type) info.mime = e.data.type;
       uploader.push(e.data);
     };
@@ -984,6 +1014,7 @@
       setTimeout(() => uploader.finish(finishInfo(r.startedAtServer, r.endedAtServer, r.beepAt, r.endBeepAt)), 200);
     };
     recorder.onerror = (e) => {
+      r.error = true;
       Registro.anotar('error', { mensaje: `grabador ${info.kind}: ${e.error?.message || e.error?.name || ''}` });
       toast(`Error del grabador (${info.kind}): ${e.error?.message || ''}`, 'error');
     };
@@ -1008,6 +1039,7 @@
       pcm.startedAtServer = pcm.session.startAt + (msg.time - pcm.startCtx) * 1000;
       pcm.uploader.anotarInicio(pcm.startedAtServer);
     } else if (msg.type === 'data') {
+      if (msg.samples.length) pcm.ultimo = localNow();
       pcm.parts.push(msg.samples);
       pcm.samples += msg.samples.length;
       if (pcm.samples >= state.ctx.sampleRate) flushPcm(pcm);   // ~1 s por trozo
@@ -1052,8 +1084,10 @@
       setTimeout(flash, endBeepLocal - localNow());
     }
     for (const r of rec.recorders) r.endBeepAt = endBeepAt;
-    rec.worklet.endBeepAt = endBeepAt;
-    rec.worklet.node.port.postMessage({ cmd: 'stop', at: ctxTimeFor(stopLocal) });
+    if (rec.worklet) {
+      rec.worklet.endBeepAt = endBeepAt;
+      rec.worklet.node.port.postMessage({ cmd: 'stop', at: ctxTimeFor(stopLocal) });
+    }
     setRecordingUi('stopping');
     setTimeout(() => {
       for (const r of rec.recorders) if (r.recorder.state !== 'inactive') { r.endedAtServer = serverNow(); r.recorder.stop(); }
@@ -1120,9 +1154,30 @@
     el.classList.remove('on'); void el.offsetWidth; el.classList.add('on');
   }
 
+  function problemaDeGrabacion() {
+    const rec = state.rec;
+    if (!rec) return 'inactiva';
+    if (rec.stopping) return 'terminando';
+    return Llamada.saludGrabacion({
+      ahora: localNow(), inicio: rec.startLocal, fallo: rec.fallo, audio: state.ctx.state,
+      micro: state.localStream.getAudioTracks()[0], camara: state.localStream.getVideoTracks()[0],
+      ultimoPCM: rec.worklet?.ultimo, videos: rec.recorders.map(r => ({
+        tipo: r.info.kind === 'camara' ? 'cámara' : 'llamada',
+        activo: r.recorder.state === 'recording', ultimo: r.ultimo, error: r.error,
+      })),
+    });
+  }
+
   function timerLoop() {
     const rec = state.rec;
     if (!rec) { $('#timer').textContent = '00:00:00'; renderRemoteStatus(); renderMarcas(); return; }
+    const problema = problemaDeGrabacion();
+    if (rec.problema !== problema) {
+      rec.problema = problema;
+      $('#recBadge').textContent = problema ? (problema === 'comprobando' || rec.stopping ? problema : '⚠ ' + problema) : '● REC';
+      Registro.anotar('salud-grabacion', { problema: problema || 'ok' });
+      sendStatusSoon();
+    }
     $('#timer').textContent = fmtTime(localNow() - rec.startLocal);
     renderRemoteStatus();
     renderMarcas();
@@ -1194,7 +1249,10 @@
       toast(limite, 'warn', 15000);
     }
     if (!state.rec) renderUploads.limiteAnotado = false;
-    if (limite) {
+    if (state.uploaders.some(u => !u.finished && u.sinRespaldo)) {
+      warn.hidden = false;
+      warn.textContent = '⚠ Sin copia local garantizada. Los datos pendientes pueden perderse al cerrar. Esperá a que se confirme la subida.';
+    } else if (limite) {
       warn.hidden = false;
       warn.textContent = limite;
     } else if (pending > 8 * 1024 * 1024 || (!state.rec && state.uploaders.some((u) => !u.finished))) {
@@ -1247,24 +1305,27 @@
   }
   function sendStatus() {
     if (!state.room) return;
+    const problema = problemaDeGrabacion();
     fetch(`/api/rooms/${encodeURIComponent(state.room)}/status`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: state.me.id, status: { recording: !!state.rec, uploads: uploadSummary(state.uploaders), mic: state.micEstado } }),
+      body: JSON.stringify({ from: state.me.id, status: { recording: !problema, problema: state.rec ? problema : null, sesion: state.rec?.session.id, uploads: uploadSummary(state.uploaders), mic: state.micEstado } }),
     }).catch(() => {});
   }
 
   function renderRemoteStatus() {
-    const st = state.remoteStatus;
+    const vigente = localNow() - state.remoteStatusAt < 15000;
+    const st = vigente && (!state.rec || state.remoteStatus?.sesion === state.rec.session.id) ? state.remoteStatus : null;
     // Si la otra persona graba o no, bien visible sobre su imagen: si se perdió la orden de grabar, se ve en
     // segundos (y su página se corrige sola), no al acabar el episodio.
     const indicador = Llamada.estadoDelOtro({
-      hayOtro: !!state.remote, yoGrabo: !!state.rec, otroGraba: st ? st.recording : undefined,
+      hayOtro: !!state.remote, yoGrabo: !!state.rec, otroGraba: st ? st.recording : false,
       msGrabando: state.rec ? localNow() - state.rec.startLocal : 0,
     });
     const rec = $('#remoteRec');
     rec.hidden = !indicador;
     rec.className = `rec-otro ${indicador || ''}`;
-    rec.textContent = indicador === 'graba' ? '● REC' : '⚠ NO ESTÁ GRABANDO';
+    rec.textContent = indicador === 'graba' ? '● REC' : !st ? '⚠ REC SIN CONFIRMAR'
+      : st.problema ? '⚠ ' + st.problema : '⚠ NO ESTÁ GRABANDO';
     if (indicador === 'no-graba' && !renderRemoteStatus.avisado) {
       renderRemoteStatus.avisado = true;
       Registro.anotar('otro-no-graba', { nombre: state.remote?.name });
