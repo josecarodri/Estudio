@@ -243,3 +243,53 @@ test('primera vez sin nada guardado: el predeterminado de Windows, y la lista si
   assert.deepStrictEqual(L.sinAlias(micros).map((d) => d.deviceId), ['w1', 'r1', 'a1']);
   assert.deepStrictEqual(L.sinAlias([micros[0]]).map((d) => d.deviceId), ['default'], 'si solo hay alias, se deja');
 });
+test('avisoDeEspacio: al entrar pide sitio para un episodio; grabando, solo si el disco se llena', () => {
+  const GB = 2 ** 30;
+  assert.strictEqual(L.avisoDeEspacio({ discoLibre: 200 * GB, propio: { quota: 100 * GB, usage: 0 } }), '');
+  assert.match(L.avisoDeEspacio({ discoLibre: 8 * GB }), /quedan 8,0 GB/);
+  assert.strictEqual(L.avisoDeEspacio({ discoLibre: 8 * GB, grabando: true }), '');
+  assert.match(L.avisoDeEspacio({ discoLibre: 2 * GB, grabando: true }), /Libera espacio ya/);
+  assert.match(L.avisoDeEspacio({ discoLibre: null, propio: { quota: 12 * GB, usage: 9 * GB } }), /3,0 GB/);
+  assert.strictEqual(L.avisoDeEspacio({ discoLibre: null }), '');
+});
+test('REC exige muestras WAV y datos recientes de cada grabador', () => {
+  const pista = { readyState: 'live', muted: false };
+  const v = { tipo: 'cámara', activo: true, ultimo: 19950 };
+  const normal = { ahora: 20000, inicio: 0, audio: 'running', micro: pista, camara: pista, ultimoPCM: 19999, videos: [v] };
+  const salud = cambios => L.saludGrabacion({ ...normal, ...cambios });
+  assert.equal(salud({}), null);
+  assert.equal(salud({ inicio: 19000, ultimoPCM: null }), 'comprobando');
+  assert.equal(salud({ ultimoPCM: 1000 }), 'sin datos WAV');
+  assert.equal(salud({ micro: { ...pista, muted: true } }), 'micro sin señal');
+  assert.equal(salud({ camara: { readyState: 'ended' } }), 'cámara sin señal');
+  assert.equal(salud({ audio: 'suspended' }), 'audio suspendido');
+  assert.equal(salud({ videos: [v, { ...v, tipo: 'llamada', ultimo: 500 }] }), 'sin datos de llamada');
+  assert.equal(salud({ videos: [{ ...v, activo: false }] }), 'sin datos de cámara');
+  assert.equal(salud({ videos: [{ ...v, error: true }] }), 'error de cámara');
+});
+
+test('fugaDeAudio: solo si mi micro repite lo que llega del otro', () => {
+  let semilla = 7;
+  const azar = () => { semilla = (semilla * 16807) % 2147483647; return semilla / 2147483647; };
+  // Habla en frases de 1 a 3 s con altibajos de sílabas; entre medias, silencio.
+  const voz = (n) => { const x = []; while (x.length < n) { const largo = 10 + azar() * 20; for (let i = 0; i < largo; i++) x.push(-18 - azar() * 18); for (let i = 0; i < 5 + azar() * 15; i++) x.push(-90); } return x.slice(0, n); };
+  const otro = voz(200); const yo = voz(200);
+  const mezcla = (...db) => 10 * Math.log10(db.reduce((s, d) => s + 10 ** (d / 10), 0));
+  const tramos = (mic) => otro.map((o, i) => ({ otro: o, rms: mic(i) }));
+  assert.strictEqual(L.fugaDeAudio(tramos((i) => mezcla(-65, (otro[i - 2] ?? -90) - 15))), true, 'altavoz');
+  assert.strictEqual(L.fugaDeAudio(tramos((i) => mezcla(-65, yo[i]))), false, 'hablamos los dos, con auriculares');
+  assert.strictEqual(L.fugaDeAudio(tramos((i) => (otro[i] > -45 ? -65 : -20 - azar() * 15))), false, 'por turnos');
+  assert.strictEqual(L.fugaDeAudio(tramos(() => -65)), false, 'yo callado');
+  // El eco es del otro: lo que me llega es mi voz, después de mí.
+  assert.strictEqual(L.fugaDeAudio(yo.map((v, i) => ({ rms: mezcla(-65, v), otro: (yo[i - 3] ?? -90) - 10 }))), false, 'eco del otro lado');
+  assert.strictEqual(L.fugaDeAudio(yo.map((v) => ({ rms: v }))), false, 'sin nadie');
+});
+
+test('lo que se dice al parar', () => {
+  assert.match(L.textoDeRevision({ estado: 'esperando', faltan: [{ nombre: 'DJ', pista: 'cámara' }] }).detalle, /Falta DJ: cámara\. No cierren/);
+  assert.match(L.textoDeRevision({ estado: 'bien' }).detalle, /Ya pueden cerrar/);
+  assert.doesNotMatch(L.textoDeRevision({ estado: 'avisos' }).detalle, /Ya pueden/);
+  assert.strictEqual(L.textoDeDespues({ copia: 'no', preparar: 'no' }), '');
+  assert.match(L.textoDeDespues({ copia: 'copiando', preparar: 'pendiente' }), /seguir encendido/);
+  assert.doesNotMatch(L.textoDeDespues({ copia: 'hecha', preparar: 'hecho' }), /seguir encendido/);
+});

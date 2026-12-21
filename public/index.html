@@ -102,12 +102,44 @@
     <div class="controls">
       <button id="btnMute" type="button" class="secondary">Silenciar</button>
       <button id="btnRecord" type="button" class="record" data-mode="idle">● Grabar</button>
+      <button id="btnPrueba" type="button" class="secondary" title="Graba 10 segundos con los dos, comprueba los archivos y te deja escucharlo">Probar 10 s</button>
       <span id="timer" class="timer">00:00:00</span>
       <span class="marcas">
         <button id="btnCorte" type="button" class="secondary" title="Abre un tramo para cortar; la siguiente pulsación (tuya o de la otra persona) lo cierra. Tecla C">✂ Cortar</button>
         <button id="btnBueno" type="button" class="secondary" title="Marca un buen momento: lo que se acaba de decir. Tecla B">★ Bueno</button>
       </span>
     </div>
+
+    <form id="marcaTexto" class="marca-texto" hidden>
+      <label for="marcaTextoCampo">★ ¿Qué fue? <span class="muted">(opcional; Enter para escribir)</span></label>
+      <input id="marcaTextoCampo" maxlength="80" autocomplete="off" placeholder="Ej.: chiste del perro">
+      <button type="submit" class="secondary">Guardar</button>
+    </form>
+
+    <section id="revision" class="card revision" hidden aria-live="polite">
+      <h2 id="revisionTitulo"></h2>
+      <p id="revisionDetalle"></p>
+      <div id="revisionPersonas"></div>
+      <p id="revisionDespues" class="muted small"></p>
+    </section>
+
+    <section class="card guion">
+      <div class="guion-top">
+        <h2>Guion</h2>
+        <button id="btnGuion" type="button" class="secondary">Editar</button>
+      </div>
+      <div id="guionVer">
+        <p class="muted small" id="guionAyuda"></p>
+        <ol id="guionTemas"></ol>
+        <p id="guionNotas" class="guion-notas"></p>
+      </div>
+      <form id="guionEditar" hidden>
+        <label>Temas, uno por línea <textarea id="guionTemasCampo" rows="6" placeholder="Intro&#10;El viaje&#10;Preguntas de la gente"></textarea></label>
+        <label>Notas <textarea id="guionNotasCampo" rows="4" maxlength="10000"></textarea></label>
+        <button type="submit" class="primary">Guardar para los dos</button>
+        <button id="btnGuionCancelar" type="button" class="link">Cancelar</button>
+      </form>
+    </section>
 
     <section class="card">
       <h2>Archivos de este dispositivo</h2>

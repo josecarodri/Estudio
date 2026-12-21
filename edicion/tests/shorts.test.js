@@ -76,3 +76,23 @@ test('subtítulos del short: frases cortas desde su principio, en ASS con letra 
   assert.match(ass, /Dialogue: 0,0:00:00\.00,0:00:0\d\.\d\d,Corto,,0,0,0,,Hola a todos\./);
   assert.doesNotMatch(ass, /[{}]Esto/);
 });
+
+test('encuadre: el recorte sigue a la persona sin enseñar el borde', () => {
+  const v = SH.recetaVertical(final(), 2, 6, { encuadres: { p1_cam_jc: 0.4, p1_cam_dj: 0.95 } });
+  const video = v.edit.filter((e) => !e.audioTrack);
+  assert.strictEqual(video[0].pan, 341);                     // 0,1 · 3,16 · 1080
+  assert.strictEqual(video[1].pan, 171);
+  assert.strictEqual(video[2].pan, -313, 'al tope: (1,58 − 1) · 1080 / 2');
+});
+
+test('encuadreDeImagenes: donde hay movimiento; nada si no se ve claro', () => {
+  const [w, h, n] = [96, 54, 20];
+  const hacer = (mueve) => {
+    const b = Buffer.alloc(w * h * n);
+    for (let f = 0; f < n; f += 1) for (let i = 0; i < w * h; i += 1) b[f * w * h + i] = 100 + (f % 5) + (mueve(i % w) ? ((f * 37 + i) % 60) : 0);
+    return b;
+  };
+  assert.ok(Math.abs(SH.encuadreDeImagenes(hacer((x) => x >= 20 && x < 50), w, h) - 0.36) < 0.03);
+  assert.strictEqual(SH.encuadreDeImagenes(hacer(() => false), w, h), null, 'solo cambia la luz');
+  assert.strictEqual(SH.encuadreDeImagenes(hacer(() => true), w, h), null, 'se mueve todo');
+});

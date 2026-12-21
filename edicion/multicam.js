@@ -190,13 +190,19 @@ function detectTurns(pistas, options) {
   const preparadas = pistas.map((p) => {
     const db = aDb(p.envelope);
     const suave = suavizar(db, Math.round(0.25 * binHz));
+    // Una pista plana no da evidencia de habla. El suelo adaptativo de
+    // monólogos por sí solo convierte incluso el cero digital en "voz".
+    let min = Infinity;
+    let max = -Infinity;
+    for (const v of suave) { min = Math.min(min, v); max = Math.max(max, v); }
+    if (max - min < 0.5 || max < -80) return null;
     const suelo = sueloDeRuido(suave);
     // Nivel típico de su voz: el percentil 90 de lo que pasa del ruido, aunque hable poco (si se tomara más bajo,
     // una interrupción corta suya contaría como muy fuerte y provocaría un corte). Si no habla nunca, 20 dB encima.
     const voz = suave.filter((v) => v > suelo + sobreSueloDb);
     const nivelVoz = voz.length ? percentil(voz, 0.9) : suelo + 20;
     return { id: p.id, suave, offsetBins: p.offsetBins, suelo, nivelVoz };
-  });
+  }).filter(Boolean);
 
   const valorEn = (pista, bin) => {
     // bin está en tiempo de la referencia; dentro del archivo es bin - offset.

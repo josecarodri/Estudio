@@ -233,6 +233,20 @@ function resolverCapitulos(entradas, ctx) {
   return { capitulos: out, avisos };
 }
 
+/*
+ * Capítulos a partir de los temas del guion marcados al grabar: [{ parte, t (s de la llamada), titulo }]. Si el
+ * instante cayó en un corte, vale lo primero que queda después (hasta 2 min). Para resolverCapitulos.
+ */
+function capitulosDeTemas(mapa, temas) {
+  const out = [];
+  for (const x of temas) {
+    let t;
+    for (let d = 0; d <= 120 && t === undefined; d += 0.5) t = aFinal(mapa, x.parte, x.t + d)[0];
+    if (t !== undefined) out.push({ titulo: x.titulo, en: String(t) });
+  }
+  return out;
+}
+
 /* La descripción para copiar en YouTube: resumen, capítulos y el pie del equipo (enlaces). */
 function descripcion({ resumen, capitulos, pie }) {
   const partes = [];
@@ -244,6 +258,7 @@ function descripcion({ resumen, capitulos, pie }) {
 }
 
 module.exports = {
+  capitulosDeTemas,
   palabrasConPuntuacion, mapaDelMontaje, aFinal, palabrasFinales, subtitulos, aSrt, tiempoSrt,
   frasesConTiempo, indice, resolverCapitulos, descripcion,
 };

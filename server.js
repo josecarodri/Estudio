@@ -18,6 +18,9 @@ const path = require('path');
 const { WebSocketServer } = require('ws');
 require('./lib/env').loadEnv(path.join(__dirname, '.env'));
 const { slug, sessionIdFromDate, wavHeader, fixWavHeader, chunkDecision, extFromMime } = require('./lib/core');
+const REV = require('./lib/revision');
+const GUION = require('./lib/guion');
+const { crearDespues } = require('./lib/despues');
 
 const HTTP_PORT = Number(process.env.PORT || 8080);
 // Puerto interno (solo 127.0.0.1) al que apuntan los túneles públicos (Cloudflare / Tailscale Funnel).
@@ -37,6 +40,10 @@ const graciaLimpiaMs = () => Number(process.env.GRACIA_LIMPIA_MS ?? 4000);
 const PINGS_SIN_RESPUESTA = Number(process.env.PINGS_SIN_RESPUESTA ?? 3);
 // Tras un reinicio del servidor, una grabación se da por «en marcha» si sus archivos crecían hace menos de esto.
 const RECUPERAR_MS = 15 * 60 * 1000;
+// La prueba previa graba esto (con claqueta y todo) y se para sola.
+const PRUEBA_MS = 10000;
+// Dónde se copia cada grabación al acabar (otro disco); vacío = sin copia.
+const COPIA_DIR = (process.env.COPIA_DIR || '').trim();
 
 // Registro en logs/estudio-AAAA-MM-DD.log: qué pasó y cuándo, para poder explicar una caída a posteriori.
 const { crearRegistro } = require('./lib/log');
@@ -62,6 +69,8 @@ async function cloudflareTurn() {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ttl: 24 * 3600 }),
+    // Con tiempo máximo: si Cloudflare no contesta, «Entrar» no se queda esperando.
+    signal: AbortSignal.timeout(8000),
   });
   if (!r.ok) throw new Error(`Cloudflare TURN respondió ${r.status}`);
   const j = await r.json();
@@ -104,13 +113,82 @@ function grabacionEnMarcha(roomName) {
   try {
     const id = fs.readdirSync(path.join(REC_DIR, roomName)).filter((n) => /^\d{4}-\d{2}-\d{2}_/.test(n)).sort().pop();
     const s = id && loadSession(roomName, id);
-    if (!s || s.stopAt || !Number.isFinite(s.startAt)) return null;
+    if (!s || s.prueba || s.stopAt || !Number.isFinite(s.startAt)) return null;
     const ultimo = Math.max(...fs.readdirSync(s.dir).map((f) => fs.statSync(path.join(s.dir, f)).mtimeMs));
     if (Date.now() - ultimo > RECUPERAR_MS) return null;
     const abierta = (s.marcas || []).find((m) => m.tipo === 'corte' && m.fin == null);
     slog('grabacion-recuperada', { sala: roomName, sesion: id, hace_s: (Date.now() - ultimo) / 1000 });
-    return { id, startAt: s.startAt, beepAt: s.beepAt, recording: true, ...(abierta ? { corteAbierto: { inicio: abierta.inicio, nombre: abierta.nombre } } : {}) };
+    return { id, startAt: s.startAt, beepAt: s.beepAt, recording: true, temas: temasDe(s), ...(abierta ? { corteAbierto: { inicio: abierta.inicio, nombre: abierta.nombre } } : {}) };
   } catch { return null; }
+}
+
+/** Los temas del guion ya empezados en esta sesión, en orden. */
+const temasDe = (s) => (s.marcas || []).filter((m) => m.tipo === 'tema').map((m) => m.texto);
+
+/** Para la grabación de la sala, para todos. Devuelve la sesión o null si no se estaba grabando. */
+function pararGrabacion(roomName, room, pedidaPor) {
+  if (!room.session?.recording) return null;
+  // Pitido final 1,5 s después de la orden (margen para que llegue por internet) y parada 1 s más tarde.
+  const t = now();
+  const endBeepAt = t + 1500;
+  const stopAt = t + 2500;
+  room.session = { ...room.session, recording: false, stopAt, endBeepAt, corteAbierto: null };
+  const s = sessions.get(`${roomName}/${room.session.id}`);
+  if (s) {
+    s.stopAt = stopAt; s.endBeepAt = endBeepAt;
+    // Un tramo «✂ cortar» que nadie cerró termina con la grabación.
+    for (const m of s.marcas || []) if (m.tipo === 'corte' && m.fin == null) { m.fin = stopAt; m.cerradoAlParar = true; }
+    saveSession(s);
+    despues.anotar(s, { preparar: true });
+  }
+  slog('grabacion-fin', { sala: roomName, sesion: room.session.id, pedida_por: pedidaPor });
+  broadcast(room, 'record-stop', room.session);
+  return room.session;
+}
+
+/** Páginas de la sala con conexión ahora mismo. */
+const conectados = (roomName) => new Set([...(rooms.get(roomName)?.peers.values() || [])].filter((p) => !p.ausente).map((p) => p.id));
+
+/** Sesiones guardadas de una sala. */
+function sesionesDeSala(roomName) {
+  try { return fs.readdirSync(path.join(REC_DIR, roomName)).map((id) => loadSession(roomName, id)).filter(Boolean); } catch { return []; }
+}
+
+// Copia a otro disco y preparación del episodio al acabar. Los turnos los da main().
+const despues = crearDespues({
+  recDir: REC_DIR, copiaDir: COPIA_DIR, preparar: process.env.PREPARAR_SOLO !== '0',
+  cli: path.join(ROOT, 'edicion', 'cli.js'), logDir: registro.carpeta(), slog,
+  grabando: () => [...rooms.values()].some((r) => r.session?.recording),
+  faltaSubir: (s) => now() < s.stopAt + 3000 || REV.pendientes(s, conectados(s.room)).length > 0,
+  sesionesDeSala, salaVacia: (sala) => !conectados(sala).size,
+});
+
+/** La revisión de una sesión parada. Se guarda: las dos páginas la piden varias veces y leer un WAV largo tarda. */
+const revisiones = new Map();
+async function revision(s) {
+  const huella = JSON.stringify([s.stopAt, Object.values(s.tracks).map((t) => [t.file, t.complete, t.bytes])]);
+  let r = revisiones.get(s.dir);
+  if (!r || r.huella !== huella) {
+    r = { huella, hecho: REV.revisar(s) };
+    revisiones.set(s.dir, r);
+    r.hecho.then((x) => slog('revision', { sala: s.room, sesion: s.id, estado: x.estado, problemas: x.personas.flatMap((p) => p.problemas.map((q) => `${p.nombre}: ${q.texto}`)).join(' | ') }),
+      () => revisiones.delete(s.dir));
+  }
+  return r.hecho;
+}
+
+/** Borra las pruebas de 10 s de hace más de un día (solo carpetas cuya session.json dice que son una prueba). */
+function limpiarPruebas() {
+  let salas = [];
+  try { salas = fs.readdirSync(REC_DIR, { withFileTypes: true }).filter((e) => e.isDirectory()); } catch { return; }
+  for (const sala of salas) {
+    for (const s of sesionesDeSala(sala.name)) {
+      if (s.prueba !== true || !(Date.now() - Date.parse(s.createdAt) > 24 * 3600e3)) continue;
+      fs.rmSync(s.dir, { recursive: true, force: true });
+      sessions.delete(`${sala.name}/${path.basename(s.dir)}`);
+      slog('prueba-borrada', { sala: sala.name, sesion: s.id });
+    }
+  }
 }
 
 /** Envía un evento a una persona; si está ausente (sin conexión) no se envía y devuelve false. */
@@ -170,6 +248,8 @@ async function guardarProgreso(file, datos) {
 }
 
 function loadSession(room, id) {
+  // El identificador llega de las páginas: solo vale un nombre de carpeta, nunca una ruta («../…»).
+  if (!id || id === '.' || id === '..' || /[/\\]/.test(id)) return null;
   const key = `${room}/${id}`;
   if (sessions.has(key)) return sessions.get(key);
   const file = path.join(sessionDir(room, id), 'session.json');
@@ -183,6 +263,30 @@ function loadSession(room, id) {
   const s = { ...datos, dir: sessionDir(room, id) };
   sessions.set(key, s);
   return s;
+}
+
+/** Bytes libres en el disco de las grabaciones, o null si no se puede saber. Se mira cada 10 s como mucho. */
+let disco = { at: 0, libre: null };
+async function discoLibre() {
+  if (Date.now() - disco.at < 10000) return disco.libre;
+  let libre = null;
+  try { const st = await fs.promises.statfs(REC_DIR); libre = st.bavail * st.bsize; } catch { /* Node antiguo o sin carpeta */ }
+  disco = { at: Date.now(), libre };
+  return libre;
+}
+
+/**
+ * Cuántos trozos de una pista están guardados de verdad (0 si no consta o si el archivo no cuadra con lo
+ * apuntado). Solo mira: no registra ni toca nada, así vale para sesiones viejas.
+ */
+function trozosGuardados(s, trackId) {
+  const pista = s && Object.hasOwn(s.tracks, trackId) ? s.tracks[trackId] : null;
+  if (!pista) return 0;
+  try {
+    const p = JSON.parse(fs.readFileSync(path.join(s.dir, `.${pista.file}.seq`), 'utf8'));
+    const tam = fs.statSync(path.join(s.dir, pista.file)).size;
+    return Number.isInteger(p.nextSeq) && tam >= (pista.format === 'wav' ? 44 : 0) + p.bytes ? p.nextSeq : 0;
+  } catch { return 0; }
 }
 
 // ---------------------------------------------------------------- utilidades HTTP
@@ -260,7 +364,7 @@ async function handle(req, res) {
   if (parts[1] === 'config') {
     // La clave solo se entrega en el PC del estudio (para construir el enlace de invitación).
     const accessKey = isLocalRequest(req) ? ACCESS_KEY : undefined;
-    return json(res, 200, { iceServers: await iceServers(), turn: hasTurn(), publicUrl, accessKey });
+    return json(res, 200, { iceServers: await iceServers(), turn: hasTurn(), publicUrl, accessKey, discoLibre: await discoLibre() });
   }
 
   // /api/rooms/:room/...
@@ -271,7 +375,7 @@ async function handle(req, res) {
 
     // Estado de la grabación de la sala. Las páginas lo consultan cada pocos segundos por si se
     // perdieron la orden de grabar o de parar (un corte de su conexión justo en ese momento).
-    if (action === 'sesion' && req.method === 'GET') return json(res, 200, { session: room.session, now: now() });
+    if (action === 'sesion' && req.method === 'GET') return json(res, 200, { session: room.session, now: now(), discoLibre: await discoLibre() });
 
     if (action === 'signal' && req.method === 'POST') {
       const msg = await readJson(req);
@@ -301,6 +405,27 @@ async function handle(req, res) {
       return json(res, 200, { ok: true, n: eventos.length });
     }
 
+    // El guion compartido: los temas y las notas del episodio.
+    if (action === 'guion') {
+      const dir = path.join(REC_DIR, roomName);
+      if (req.method === 'GET') return json(res, 200, GUION.leer(dir));
+      const msg = await readJson(req);
+      const g = GUION.guardar(dir, msg);
+      if (!g) return json(res, 409, { error: 'La otra persona lo cambió antes', guion: GUION.leer(dir) });
+      broadcast(room, 'guion', { de: msg.from, guion: g });
+      return json(res, 200, g);
+    }
+
+    // Cómo quedó una grabación ya parada: la página lo pregunta hasta que está todo subido y revisado.
+    if (action === 'revision' && req.method === 'GET') {
+      const s = loadSession(roomName, url.searchParams.get('session'));
+      if (!s) return json(res, 404, { error: 'Sesión desconocida' });
+      if (room.session?.recording && room.session.id === s.id) return json(res, 409, { error: 'Aún se está grabando' });
+      const faltan = REV.pendientes(s, conectados(roomName));
+      const r = faltan.length || (s.stopAt && now() < s.stopAt + 3000) ? { estado: 'esperando', faltan } : await revision(s);
+      return json(res, 200, { ...r, sesion: s.id, prueba: !!s.prueba, segundos: s.stopAt ? Math.round((s.stopAt - s.startAt) / 1000) : null, despues: despues.estado(s) });
+    }
+
     if (action === 'status' && req.method === 'POST') {
       const msg = await readJson(req);
       broadcast(room, 'status', { from: msg.from, status: msg.status }, msg.from);
@@ -311,6 +436,7 @@ async function handle(req, res) {
       const msg = await readJson(req);
       if (msg.action === 'start') {
         if (room.session?.recording) return json(res, 409, { error: 'Ya se está grabando' });
+        const prueba = msg.prueba === true;
         const t = now();
         const id = sessionIdFromDate(new Date(t));
         const dir = sessionDir(roomName, id);
@@ -320,32 +446,20 @@ async function handle(req, res) {
         const s = {
           room: roomName, id, dir, createdAt: new Date(t).toISOString(), startAt, beepAt: startAt + 1000,
           participants: Object.fromEntries(peerList(room).map((p) => [p.id, { name: p.name, device: p.device }])),
-          tracks: {},
+          tracks: {}, ...(prueba ? { prueba: true } : {}),
         };
         sessions.set(`${roomName}/${id}`, s);
         saveSession(s);
-        room.session = { id, startAt, beepAt: s.beepAt, recording: true };
-        slog('grabacion-inicio', { sala: roomName, sesion: id, personas: peerList(room).map((p) => p.name).join(',') });
+        room.session = { id, startAt, beepAt: s.beepAt, recording: true, ...(prueba ? { prueba: true } : {}) };
+        slog('grabacion-inicio', { sala: roomName, sesion: id, prueba: prueba || undefined, personas: peerList(room).map((p) => p.name).join(',') });
         broadcast(room, 'record-start', room.session);
+        // La orden de parar lleva 2,5 s de margen: así dura lo previsto.
+        if (prueba) setTimeout(() => { if (room.session?.id === id) pararGrabacion(roomName, room, 'prueba'); }, startAt + PRUEBA_MS - 2500 - t).unref();
         return json(res, 200, room.session);
       }
       if (msg.action === 'stop') {
-        if (!room.session?.recording) return json(res, 409, { error: 'No se está grabando' });
-        // Pitido final 1,5 s después de la orden (margen para que llegue por internet) y parada 1 s más tarde.
-        const t = now();
-        const endBeepAt = t + 1500;
-        const stopAt = t + 2500;
-        room.session = { ...room.session, recording: false, stopAt, endBeepAt, corteAbierto: null };
-        const s = sessions.get(`${roomName}/${room.session.id}`);
-        if (s) {
-          s.stopAt = stopAt; s.endBeepAt = endBeepAt;
-          // Un tramo «✂ cortar» que nadie cerró termina con la grabación.
-          for (const m of s.marcas || []) if (m.tipo === 'corte' && m.fin == null) { m.fin = stopAt; m.cerradoAlParar = true; }
-          saveSession(s);
-        }
-        slog('grabacion-fin', { sala: roomName, sesion: room.session.id, pedida_por: msg.from });
-        broadcast(room, 'record-stop', room.session);
-        return json(res, 200, room.session);
+        const parada = pararGrabacion(roomName, room, msg.from);
+        return parada ? json(res, 200, parada) : json(res, 409, { error: 'No se está grabando' });
       }
       return json(res, 400, { error: 'Acción desconocida' });
     }
@@ -370,6 +484,19 @@ async function handle(req, res) {
       if (msg.tipo === 'bueno') {
         marca = { tipo: 'bueno', hora, ...quien };
         s.marcas.push(marca);
+      } else if (msg.tipo === 'texto') {
+        // Dos palabras para una ★ ya puesta (se reconoce por su hora).
+        marca = s.marcas.find((m) => m.tipo === 'bueno' && m.hora === msg.hora);
+        if (!marca) return json(res, 404, { error: 'No encuentro esa marca' });
+        marca.texto = String(msg.texto || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      } else if (msg.tipo === 'tema') {
+        // Empieza un tema del guion: el editor lo propone como capítulo.
+        const texto = String(msg.texto || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        if (!texto) return json(res, 400, { error: 'Falta el tema' });
+        if (temasDe(s).includes(texto)) return json(res, 200, { ok: true, session: sesion });   // los dos a la vez
+        marca = { tipo: 'tema', hora, texto, ...quien };
+        s.marcas.push(marca);
+        room.session = { ...sesion, temas: temasDe(s) };
       } else if (msg.tipo === 'corte') {
         const abierta = s.marcas.find((m) => m.tipo === 'corte' && m.fin == null);
         // Se pide abrir o cerrar (no «cambiar»): si los dos pulsan a la vez, no se abre y se cierra en el acto.
@@ -439,6 +566,9 @@ async function handle(req, res) {
     const file = path.join(s.dir, fileName);
     const progressFile = path.join(s.dir, `.${fileName}.seq`);
     let t = tracks.get(key);
+    if (s.tracks[trackId] && s.tracks[trackId].file !== fileName) {
+      return json(res, 409, { error: 'Cambió el formato de la pista. Conservá la copia local.' });
+    }
     if (!t && fs.existsSync(file) && fs.existsSync(progressFile)) {
       // El servidor se reinició a mitad de grabación: se continúa donde se quedó.
       const p = JSON.parse(fs.readFileSync(progressFile, 'utf8'));
@@ -447,6 +577,10 @@ async function handle(req, res) {
       // llegar otra vez: se quita para que no quede duplicado.
       const esperado = cabecera(t) + p.bytes;
       const tam = fs.statSync(file).size;
+      if (!Number.isSafeInteger(p.bytes) || p.bytes < 0 || !Number.isSafeInteger(p.nextSeq) || p.nextSeq < 0 ||
+          tam < esperado || (s.tracks[trackId]?.complete && tam !== esperado)) {
+        return json(res, 409, { error: 'El archivo no coincide con el progreso guardado. Conservá la copia local.' });
+      }
       if (tam > esperado) {
         slog('pista-recortada', { sala: s.room, sesion: s.id, archivo: fileName, sobraban_bytes: tam - esperado });
         fs.truncateSync(file, esperado);
@@ -454,10 +588,18 @@ async function handle(req, res) {
       tracks.set(key, t);
     }
     if (!t) {
+      if (fs.existsSync(progressFile) || s.tracks[trackId]?.complete ||
+          (fs.existsSync(file) && fs.statSync(file).size > (ext === 'wav' ? 44 : 0))) {
+        return json(res, 409, { error: 'Falta el archivo o su registro de progreso. Se conserva lo existente.' });
+      }
       if (ext === 'wav') fs.writeFileSync(file, wavHeader(m.sampleRate || 48000, m.channels || 1, 0));
       else fs.writeFileSync(file, Buffer.alloc(0));
       t = { file, progressFile, nextSeq: 0, bytes: 0, ext };
       tracks.set(key, t);
+    }
+    if (s.tracks[trackId]?.complete) {
+      t.closed = true;
+      return json(res, 200, { track: trackId, file: fileName, nextSeq: t.nextSeq, bytes: t.bytes });
     }
     s.tracks[trackId] = {
       ...(s.tracks[trackId] || {}),
@@ -467,7 +609,7 @@ async function handle(req, res) {
       complete: false,
     };
     saveSession(s);
-    return json(res, 200, { track: trackId, file: fileName, nextSeq: t.nextSeq });
+    return json(res, 200, { track: trackId, file: fileName, nextSeq: t.nextSeq, bytes: t.bytes });
   }
 
   // PUT /api/upload?room&session&track&seq — un trozo de grabación (en orden)
@@ -481,6 +623,7 @@ async function handle(req, res) {
     if (decision === 'invalid') { req.resume(); return json(res, 400, { error: 'seq no válido' }); }
     if (decision === 'gap') { req.resume(); return json(res, 409, { error: 'Falta un trozo anterior', expected: t.nextSeq }); }
     const body = await readBody(req);
+    if (!body.length) return json(res, 400, { error: 'Trozo vacío' });
     if (decision === 'duplicate') return json(res, 200, { ok: true, duplicate: true, nextSeq: t.nextSeq });
     // Serializa escrituras de la misma pista. La decisión se vuelve a tomar dentro: mientras llegaba
     // este cuerpo pudo llegar y guardarse el mismo trozo por otro envío (dos pestañas, un reintento),
@@ -491,7 +634,9 @@ async function handle(req, res) {
     const turno = (t.writing || Promise.resolve()).catch(() => {}).then(async () => {
       const ahora = chunkDecision(t.nextSeq, seq);
       if (ahora !== 'append') return ahora;
+      if (t.closed) return 'closed';
       const antes = cabecera(t) + t.bytes;
+      if ((await fs.promises.stat(t.file)).size < antes) return 'short';
       const progreso = { nextSeq: t.nextSeq + 1, bytes: t.bytes + body.length };
       try {
         // Si un fallo anterior dejó algo de más y no se pudo quitar, se quita ahora (si no, quedaría repetido).
@@ -512,9 +657,16 @@ async function handle(req, res) {
     });
     t.writing = turno;
     const hecho = await turno;
+    if (hecho === 'closed' || hecho === 'short') return json(res, 409, { error: 'Pista cerrada o truncada. Conservá la copia local.' });
     if (hecho === 'duplicate') return json(res, 200, { ok: true, duplicate: true, nextSeq: t.nextSeq });
     if (hecho === 'gap') return json(res, 409, { error: 'Falta un trozo anterior', expected: t.nextSeq });
     return json(res, 200, { ok: true, nextSeq: t.nextSeq, bytes: t.bytes });
+  }
+
+  // GET /api/tracks/guardado — para que la página borre de su almacén lo que ya está entero aquí.
+  if (parts[1] === 'tracks' && parts[2] === 'guardado' && req.method === 'GET') {
+    const s = loadSession(slug(url.searchParams.get('room'), 'sala'), url.searchParams.get('session'));
+    return json(res, 200, { trozos: trozosGuardados(s, url.searchParams.get('track')) });
   }
 
   // POST /api/tracks/start — hora a la que empezó de verdad una pista. Se manda en cuanto se sabe (y no
@@ -536,23 +688,42 @@ async function handle(req, res) {
     const s = loadSession(slug(m.room, 'sala'), String(m.session || ''));
     if (!s || !s.tracks[m.track]) return json(res, 404, { error: 'Pista desconocida' });
     const t = tracks.get(`${s.room}/${s.id}/${m.track}`);
-    if (t) {
-      await (t.writing || Promise.resolve()).catch(() => {});
-      if (t.nextSeq < m.chunks) return json(res, 409, { error: 'Faltan trozos', expected: t.nextSeq });
-      if (t.ext === 'wav') fixWavHeader(t.file);
+    // Después de reiniciar, el registro reconstruye la pista desde su .seq.
+    if (!t) return json(res, 404, { error: 'Hay que volver a registrar la pista' });
+    if (!Number.isSafeInteger(m.chunks) || m.chunks <= 0) return json(res, 400, { error: 'No hay fragmentos válidos' });
+    // Esperar también a los envíos que hayan entrado durante la espera.
+    let turno;
+    do {
+      turno = t.writing;
+      if (turno) await turno.catch(() => {});
+    } while (turno !== t.writing);
+    if (t.nextSeq < m.chunks) return json(res, 409, { error: 'Faltan trozos', expected: t.nextSeq });
+    const bytes = fs.statSync(t.file).size;
+    const progreso = JSON.parse(fs.readFileSync(t.progressFile, 'utf8'));
+    if (t.nextSeq !== m.chunks || progreso.nextSeq !== t.nextSeq || progreso.bytes !== t.bytes ||
+        bytes !== cabecera(t) + t.bytes || (m.bytesTotal !== undefined && m.bytesTotal !== t.bytes)) {
+      return json(res, 409, { error: 'No coinciden los fragmentos o el tamaño. Conservá la copia local.' });
     }
-    Object.assign(s.tracks[m.track], {
+    if (t.closed) return json(res, 200, { ok: true, track: s.tracks[m.track] });
+    if (t.ext === 'wav') fixWavHeader(t.file);
+    const previa = s.tracks[m.track];
+    s.tracks[m.track] = {
+      ...previa,
       complete: true,
       chunks: m.chunks,
-      bytes: t ? fs.statSync(t.file).size : null,
+      bytes,
       startedAtServer: m.startedAtServer ?? s.tracks[m.track].startedAtServer ?? null,
       endedAtServer: m.endedAtServer ?? null,
       beepOffsetSec: m.beepOffsetSec ?? null,
       endBeepOffsetSec: m.endBeepOffsetSec ?? null,
       clockRttMs: m.clockRttMs ?? null,
       userAgent: String(m.userAgent || '').slice(0, 300),
-    });
-    saveSession(s);
+    };
+    try { saveSession(s); } catch (err) { s.tracks[m.track] = previa; throw err; }
+    t.closed = true;
+    // Si ya se había copiado, hay algo nuevo que copiar.
+    const enMarcha = rooms.get(s.room)?.session;
+    if (!(enMarcha?.recording && enMarcha.id === s.id)) despues.anotar(s);
     return json(res, 200, { ok: true, track: s.tracks[m.track] });
   }
 
@@ -568,7 +739,7 @@ async function handle(req, res) {
           if (!s) continue;
           const files = fs.readdirSync(s.dir).filter((f) => !f.startsWith('.'))
             .map((f) => ({ name: f, bytes: fs.statSync(path.join(s.dir, f)).size, url: `/grabaciones/${encodeURIComponent(room)}/${encodeURIComponent(id)}/${encodeURIComponent(f)}` }));
-          list.push({ room, id, createdAt: s.createdAt, startAt: s.startAt, beepAt: s.beepAt, participants: s.participants, tracks: s.tracks, files });
+          list.push({ room, id, prueba: !!s.prueba, createdAt: s.createdAt, startAt: s.startAt, beepAt: s.beepAt, participants: s.participants, tracks: s.tracks, files });
         }
       }
     }
@@ -587,7 +758,7 @@ function attachSignaling(server, { requireKey = false } = {}) {
     const url = new URL(req.url, 'http://x');
     const m = /^\/api\/rooms\/([^/]+)\/ws$/.exec(url.pathname);
     if (requireKey) req.viaPublic = true;
-    if (!m || (requireKey && !hasValidKey(req, url))) {
+    if (!m || (requireKey ? !hasValidKey(req, url) : !esDeEstePc(req))) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }
@@ -646,7 +817,8 @@ function onPeerSocket(ws, rawRoom, params, req) {
     slog('ws-abierto', { sala: roomName, peer: id, nombre: name, dispositivo: device, ua: req.headers['user-agent'] });
   }
   // Quien abre la sala en este mismo PC recibe el enlace de invitación ya copiado en el portapapeles.
-  const inviteCopied = room.peers.size === 1 && isLocalRequest(req) && publicUrl
+  // Solo al entrar, no en cada reconexión: pisaría lo que haya copiado mientras tanto.
+  const inviteCopied = !existing && room.peers.size === 1 && isLocalRequest(req) && publicUrl
     ? copyToClipboard(inviteLink(roomName)) : false;
   send(peer, 'welcome', { id, room: roomName, peers: peerList(room).filter((p) => p.id !== id), session: room.session, inviteCopied, volvio });
   broadcast(room, 'peer-joined', { id, name: peer.name, device: peer.device, volvio }, id);
@@ -764,7 +936,19 @@ function inviteLink(room) {
   return `${publicUrl}/?sala=${encodeURIComponent(room)}&k=${encodeURIComponent(ACCESS_KEY)}`;
 }
 
+/*
+ * El puerto del propio PC no pide clave, así que solo vale abierto como localhost: otra web abierta en el PC no
+ * debe poder mandarle órdenes (Origin ajeno) ni llegar con un dominio que apunte a 127.0.0.1 (Host ajeno).
+ */
+function esDeEstePc(req) {
+  const local = (h) => /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(h || '');
+  if (!local(req.headers.host)) return false;
+  if (!req.headers.origin) return true;
+  try { return local(new URL(req.headers.origin).host); } catch { return false; }
+}
+
 function onRequest(req, res) {
+  if (!req.viaPublic && !esDeEstePc(req)) return forbidden(res, 'El estudio de este PC solo se abre como http://localhost.');
   handle(req, res).catch((err) => {
     if (!res.headersSent) json(res, err.status || 500, { error: err.message });
     else res.end();
@@ -876,6 +1060,19 @@ async function main() {
     });
     httpServer.listen(HTTP_PORT, '127.0.0.1', r);
   });
+  limpiarPruebas();
+  // Lo de la última semana que quedara sin copiar (se cerró el estudio antes de acabar) se copia ahora.
+  if (COPIA_DIR) {
+    for (const sala of fs.readdirSync(REC_DIR)) {
+      for (const s of sesionesDeSala(sala)) {
+        const hace = Date.now() - (s.stopAt || Date.parse(s.createdAt));
+        // Sin parada apuntada puede seguir en marcha (el servidor se reinició grabando): getRoom la recupera.
+        if (hace < 7 * 24 * 3600e3 && (s.stopAt || !getRoom(sala).session)) despues.anotar(s);
+      }
+    }
+  }
+  setInterval(() => { Promise.resolve(despues.turno()).catch((err) => slog('despues-error', { mensaje: err.message })); }, 5000);
+  process.on('exit', () => despues.parar());
   slog('arranque', { pid: process.pid, node: process.version, turn: hasTurn(), grabaciones: REC_DIR, logs: registro.carpeta() });
   // Un error que se escapa también queda anotado (y se muestra), para no perder la pista de por qué cayó el servidor.
   process.on('uncaughtException', (err) => { slog('error-no-capturado', { mensaje: err?.message, pila: String(err?.stack || '').split('\n')[1]?.trim() }); console.error(err); });
@@ -884,6 +1081,7 @@ async function main() {
   console.log(`   Registro de lo que ocurre: ${registro.carpeta()}\n`);
   console.log(`   En este PC:          http://localhost:${HTTP_PORT}`);
   console.log(`   TURN: ${hasTurn() ? 'configurado ✓' : 'no configurado (opcional, ver .env.ejemplo)'}`);
+  console.log(`   Copia de seguridad:  ${COPIA_DIR || 'sin configurar («Elegir copia de seguridad (Windows).bat»)'}`);
   const wantsTailscale = process.argv.includes('--tailscale') || String(process.env.PUBLICO || '').toLowerCase() === 'tailscale';
   const ownTunnel = !!process.env.PUBLIC_URL && !wantsTailscale;   // túnel propio hacia PUBLIC_PORT
   // Servidor solo para los túneles: escucha únicamente en este PC y exige la clave de acceso.
@@ -918,4 +1116,4 @@ function openBrowser(url) {
 
 if (require.main === module) main();
 
-module.exports = { onRequest, onPublicRequest, attachSignaling, iceServers, hasTurn, ACCESS_KEY, PUBLIC_PORT };
+module.exports = { despues, limpiarPruebas, onRequest, onPublicRequest, attachSignaling, iceServers, hasTurn, ACCESS_KEY, PUBLIC_PORT };

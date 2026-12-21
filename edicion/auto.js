@@ -57,7 +57,8 @@ function llamadaDe(parte, montaje) {
  * instante), pasadas al reloj de la llamada de la parte: el de los cortes y la transcripción. Las horas
  * del session.json son del reloj del servidor; cada pista de la llamada apunta a qué hora del servidor
  * empezó, y si la llamada quedó partida, llamada-unida.json dice dónde va cada tramo.
- * Devuelve [{ tipo: 'corte'|'bueno', desde, hasta, nombre, persona, cerradoAlParar }] en segundos.
+ * Devuelve [{ tipo: 'corte'|'bueno'|'tema', desde, hasta, nombre, persona, texto, cerradoAlParar }] en segundos.
+ * `texto`: el del tema del guion que empezó ahí, o el que se escribió para la ★.
  */
 function marcasEnVivo(parte, montaje) {
   const sesionFile = parte.carpeta ? path.join(parte.carpeta, 'session.json') : null;
@@ -80,9 +81,9 @@ function marcasEnVivo(parte, montaje) {
   };
   const out = [];
   for (const m of marcas) {
-    if (m && m.tipo === 'bueno' && Number.isFinite(m.hora)) {
+    if (m && (m.tipo === 'bueno' || m.tipo === 'tema') && Number.isFinite(m.hora)) {
       const t = aLlamada(m.hora);
-      out.push({ tipo: 'bueno', desde: t, hasta: t, nombre: m.nombre || '', persona: m.persona || null });
+      out.push({ tipo: m.tipo, desde: t, hasta: t, nombre: m.nombre || '', persona: m.persona || null, ...(m.texto ? { texto: String(m.texto) } : {}) });
     } else if (m && m.tipo === 'corte' && Number.isFinite(m.inicio)) {
       out.push({
         tipo: 'corte', desde: aLlamada(m.inicio), hasta: aLlamada(Number.isFinite(m.fin) ? m.fin : m.inicio),
@@ -113,7 +114,9 @@ function guiasDeMarcas(receta, marcas, tramos) {
     const at = Math.round((m.desde - origen) * fps);
     if (at < 0 || at >= fin) continue;
     if (m.tipo === 'bueno') {
-      if (cubierto(m.desde, m.desde + 0.01) === 0) guias.push({ at, name: `★ ${m.nombre}`, color: 'Green' });
+      if (cubierto(m.desde, m.desde + 0.01) === 0) guias.push({ at, name: `★ ${m.texto ? `${m.texto} · ` : ''}${m.nombre}`, color: 'Green' });
+    } else if (m.tipo === 'tema') {
+      if (cubierto(m.desde, m.desde + 0.01) === 0) guias.push({ at, name: `Tema: ${m.texto}`, color: 'Blue' });
     } else if (m.hasta - m.desde >= CORTE_EN_VIVO_MINIMO && cubierto(m.desde, m.hasta) < 0.8 * (m.hasta - m.desde)) {
       sinCortar += 1;
       guias.push({ at, name: `✂ ${m.nombre} (marcado en vivo, ${Math.round(m.hasta - m.desde)} s, sin cortar)`, color: 'Red' });
@@ -237,7 +240,7 @@ function estado(carpeta) {
 function huellaDeParte(parte, cfg) {
   const archivos = parte.archivos.map((f) => { const s = fs.statSync(f); return [path.basename(f), s.size, Math.round(s.mtimeMs)]; });
   // v: versión del reparto de cámaras; se sube cuando cambia cómo se calcula (v2: el plano mínimo se cumple siempre).
-  const ajustes = { desde: cfg.desde, hasta: cfg.hasta, audioOffset: cfg.audioOffset, minShot: cfg.minShot, lufs: cfg.lufsMicros, v: 2 };
+  const ajustes = { desde: cfg.desde, hasta: cfg.hasta, audioOffset: cfg.audioOffset, minShot: cfg.minShot, lufs: cfg.lufsMicros, v: 3 };
   return crypto.createHash('sha1').update(JSON.stringify({ archivos, ajustes })).digest('hex').slice(0, 16);
 }
 
@@ -322,7 +325,7 @@ function sueloDeRuido(archivo) {
  * página) mientras esa persona seguía hablando, la llamada dice «silencio» y no lo es: se quitaría
  * algo que se dijo. Antes de quitar un silencio se mira en los micros: si alguno tiene voz (más de
  * `minimoVoz` s claramente por encima de su ruido de fondo), ese silencio se deja y se avisa.
- * `tramos` en segundos de la llamada; devuelve { quedan, descartados }.
+ * `tramos` en segundos de la llamada; devuelve { quedan, descartados, revisar }.
  */
 function confirmarSilencios(receta, tramos, opciones) {
   const o = opciones || {};
@@ -333,7 +336,7 @@ function confirmarSilencios(receta, tramos, opciones) {
   const micros = receta.edit.filter((e) => e.audioTrack).map((e) => {
     const media = (receta.media || []).find((m) => m.id === e.clip);
     // Segundo de la llamada en el que empieza el archivo: así se pasa de un reloj al otro.
-    return media && { e, archivo: media.path, desfase: origen + e.at / fps - (e.in || 0) / fps };
+    return { e, archivo: media?.path, desfase: origen + e.at / fps - (e.in || 0) / fps };
   }).filter(Boolean);
   const suelos = new Map();
   const umbralDe = (archivo) => {
@@ -346,25 +349,35 @@ function confirmarSilencios(receta, tramos, opciones) {
   };
   const quedan = [];
   const descartados = [];
+  const revisar = [];
   for (const t of tramos) {
+    let incompleto = false;
+    let leidos = 0;
     let voz = null;
     for (const m of micros) {
       const desde = Math.max(t.desde, origen + m.e.at / fps);
       const hasta = Math.min(t.hasta, origen + (m.e.at + m.e.duration) / fps);
-      if (hasta - desde < minimoVoz) continue;
+      if (hasta <= desde) continue;
+      if (!m.archivo) { incompleto = true; continue; }
       const umbral = umbralDe(m.archivo);
       const x = umbral === null ? null : A.pcm(m.archivo, desde - m.desfase, hasta - desde);
-      if (!x) continue;
+      // PCM de 16 kHz. Una lectura parcial tampoco confirma un silencio.
+      if (!x?.length || x.length < Math.floor((hasta - desde) * 16000) - 1) {
+        incompleto = true;
+        continue;
+      }
+      leidos++;
       const segundos = A.energia(x).filter((db) => db > umbral).length * 0.05;
-      if (segundos >= minimoVoz) {
+      if (segundos >= minimoVoz || (hasta - desde < minimoVoz && segundos > 0)) {
         voz = { micro: m.e.clip.replace(/^(p\d+_)?mic_/, ''), segundos };
         break;
       }
     }
     if (voz) descartados.push({ ...t, ...voz });
+    else if (incompleto || !leidos) revisar.push(t);
     else quedan.push(t);
   }
-  return { quedan, descartados };
+  return { quedan, descartados, revisar };
 }
 
 function tiempoASeg(v) {
@@ -378,7 +391,7 @@ function analizar(carpeta, flags) {
   const r = EP.rutas(carpeta);
   if (!existe(r.originales)) throw new Error(`no existe ${r.originales}`);
   const { config } = EP.cargarConfig(r.base);
-  for (const n of EP.convertirWebmSueltos(r.originales)) console.log(`convertido a MP4 (sin recodificar): ${n}`);
+  for (const n of EP.convertirWebmSueltos(r.originales)) console.log(`convertido a MP4: ${n}`);
   const partes = EP.agruparPartes(r.originales);
   if (!partes.length) throw new Error('no hay archivos en originales/');
   fs.mkdirSync(r.montaje, { recursive: true });
@@ -414,9 +427,12 @@ function analizar(carpeta, flags) {
     // (buenos momentos) y los ✂ sin tramo se listan aparte, con lo que se dijo justo antes de la marca.
     const momentos = [];
     const paraRevisar = [];
+    const temas = [];
     for (const m of marcasEnVivo(parte, r.montaje)) {
       if (m.tipo === 'bueno') {
-        momentos.push({ t: m.desde, nombre: m.nombre, texto: textoEntre(segs, m.desde - 30, m.desde + 2) });
+        momentos.push({ t: m.desde, nombre: m.nombre, ...(m.texto ? { titulo: m.texto } : {}), texto: textoEntre(segs, m.desde - 30, m.desde + 2) });
+      } else if (m.tipo === 'tema') {
+        temas.push({ t: m.desde, titulo: m.texto });
       } else if (m.hasta - m.desde < CORTE_EN_VIVO_MINIMO) {
         paraRevisar.push({ t: m.desde, nombre: m.nombre, texto: textoEntre(segs, m.desde - 20, m.desde + 2) });
       } else {
@@ -435,7 +451,7 @@ function analizar(carpeta, flags) {
       const s = A.saltoDeBrilloInicial(cam, 45, 8);
       if (s) brillos.push({ archivo: path.basename(cam), ...s });
     }
-    propuesta.partes[parte.id] = { llamada: path.basename(llamada), duracion: lim.duracion, inicioVoz: lim.inicio, finVoz: lim.fin, pitidoInicio: !!lim.pitidoInicio, pitidoFin: !!lim.pitidoFin, silencios, marcas, brillos, momentos, paraRevisar };
+    propuesta.partes[parte.id] = { llamada: path.basename(llamada), duracion: lim.duracion, inicioVoz: lim.inicio, finVoz: lim.fin, pitidoInicio: !!lim.pitidoInicio, pitidoFin: !!lim.pitidoFin, silencios, marcas, brillos, momentos, paraRevisar, temas };
 
     md.push(`## Parte ${parte.id} — ${path.basename(llamada)} (${reloj(lim.duracion)})`);
     md.push(`- Inicio de voz: ${lim.inicio != null ? `${lim.inicio.toFixed(2)} s` : '— (no hay pitido inicial)'} · Final de voz: ${lim.fin != null ? `${reloj(lim.fin)}` : '— (no hay pitido de cierre: ¿se cortó la grabación?)'}`);
@@ -452,7 +468,11 @@ function analizar(carpeta, flags) {
     }
     if (momentos.length) {
       md.push('- ★ Momentos buenos marcados en vivo (lo de justo antes de la marca):');
-      for (const x of momentos) md.push(`  - ${reloj(x.t)} · ${x.nombre}${x.texto ? ` · «${x.texto}»` : ''}`);
+      for (const x of momentos) md.push(`  - ${reloj(x.t)} · ${x.nombre}${x.titulo ? ` · **${x.titulo}**` : ''}${x.texto ? ` · «${x.texto}»` : ''}`);
+    }
+    if (temas.length) {
+      md.push('- Temas del guion, cuando se marcaron (salen como capítulos si no hay «capitulos» en el episodio.json):');
+      for (const x of temas) md.push(`  - ${reloj(x.t)} · ${x.titulo}`);
     }
     if (paraRevisar.length) {
       md.push('- ✂ marcados en vivo sin tramo (dos pulsaciones seguidas): revisa lo de justo antes:');

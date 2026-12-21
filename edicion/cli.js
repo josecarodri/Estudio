@@ -822,6 +822,13 @@ function cmdMulticam(args) {
       const ms = nudge(persona.id) || nudge(personaBase(persona.id));
       offsets[persona.mic] = offsets[persona.cam] + r.seconds + ms / 1000;
       confianzas[persona.mic] = r.confidence;
+      const deriva = SY.medirDeriva(envs[persona.cam].envelope, envs[persona.mic].envelope, r.seconds);
+      if (deriva && !deriva.fiable) console.log(`  ⚠ ${persona.id} · faltan ventanas fiables para medir la deriva. Revisá la sincronía.`);
+      else if (deriva) {
+        const alerta = Math.abs(deriva.cambioMs) >= 1000 / fps;
+        console.log(`  ${persona.id} · variación estimada del desfase ${deriva.cambioMs.toFixed(1)} ms (${deriva.ppm.toFixed(1)} ppm)`
+          + (alerta ? ' ⚠ Revisá el inicio y el final. Solo se aplica el desfase global.' : ''));
+      }
       console.log(`  ${MC.nombreBase(persona.mic).padEnd(22)} ${r.seconds >= 0 ? '+' : ''}${r.seconds.toFixed(3)}s` +
         ` respecto a ${MC.nombreBase(persona.cam)} · confianza ${r.confidence.toFixed(1)}` +
         `${r.confidence >= 5 ? '' : '  <-- POCO FIABLE'}` +
@@ -1217,7 +1224,7 @@ function cmdEpisodio(args) {
   const { config } = cargada;
   mostrarConfig(cargada);
 
-  for (const n of EP.convertirWebmSueltos(r.originales)) console.log(`convertido a MP4 (sin recodificar): ${n}`);
+  for (const n of EP.convertirWebmSueltos(r.originales)) console.log(`convertido a MP4: ${n}`);
   const partes = EP.agruparPartes(r.originales);
   if (!partes.length) throw new Error(`no hay archivos de vídeo ni audio en ${r.originales}.`);
   mostrarPartes(partes);
@@ -1362,6 +1369,9 @@ function cmdEpisodio(args) {
         for (const d of conf.descartados) {
           console.log(`    no se corta ${segundosAReloj(d.desde)} → ${segundosAReloj(d.hasta)}: la llamada calla, pero en el micro de ${d.micro} hay ${d.segundos.toFixed(1)} s de voz (¿se cortó la llamada?)`);
         }
+        for (const t of conf.revisar || []) {
+          console.log(`  ⚠ Se conserva ${segundosAReloj(t.desde)} → ${segundosAReloj(t.hasta)} porque no se pudo comprobar el audio. Revisá el tramo.`);
+        }
         tramos.push(...conf.quedan.map((t) => ({ ...t, motivo: 'silencio' })));
       }
     }
@@ -1371,7 +1381,8 @@ function cmdEpisodio(args) {
       const g = AU.guiasDeMarcas(receta, enVivo, tramos);
       receta = { ...receta, guides: [...(receta.guides || []), ...g.guias] };
       const buenos = enVivo.filter((m) => m.tipo === 'bueno').length;
-      console.log(`  marcas en vivo: ${buenos} ★, ${enVivo.length - buenos} ✂ (en el proyecto como guías)`);
+      const temas = enVivo.filter((m) => m.tipo === 'tema').length;
+      console.log(`  marcas en vivo: ${buenos} ★, ${enVivo.length - buenos - temas} ✂${temas ? `, ${temas} tema(s)` : ''} (en el proyecto como guías)`);
       if (g.sinCortar) {
         console.log(`  aviso   ${g.sinCortar} tramo(s) ✂ marcados en vivo NO se cortan: si sobran, aprueba su propuesta (ver montaje/propuesta.md)`);
       }
@@ -1438,9 +1449,8 @@ function cmdEpisodio(args) {
         console.log(`    ${segundosAReloj(t.desde)} → ${segundosAReloj(t.hasta)}`);
       }
     }
+    receta = CUT.insertarEnOriginal(receta, recetaSinCortar, tramos, insertados);
     for (const ins of insertados) {
-      const pos = CUT.posicionTrasCortes(recetaSinCortar, tramos, ins.antes);
-      receta = CUT.insertarTramo(receta, ins.tramo, pos, '');
       console.log(`  insertado: ${segundosAReloj(ins.desde)} → ${segundosAReloj(ins.hasta)} (${(ins.tramo.frames / Number(receta.project.fps)).toFixed(1)} s) antes de ${segundosAReloj(ins.antes)}`);
     }
     fs.writeFileSync(path.join(carpetaParte, 'multicam-cortado.json'), `${JSON.stringify(receta, null, 2)}\n`, 'utf8');
@@ -1914,7 +1924,7 @@ function textoDelMontaje(r, config, { transcribirSiFalta }) {
 function paqueteYoutube(r, config, { transcribirSiFalta }) {
   const texto0 = textoDelMontaje(r, config, { transcribirSiFalta });
   if (!texto0) return null;
-  const { mapa, transcripciones, palabras } = texto0;
+  const { mapa, transcripciones, palabras, partes } = texto0;
   const nombre = path.basename(r.base);
   fs.mkdirSync(r.entrega, { recursive: true });
   const cues = YT.subtitulos(palabras);
@@ -1926,7 +1936,12 @@ function paqueteYoutube(r, config, { transcribirSiFalta }) {
     ...YT.indice(palabras).map((l) => `- ${l}`), '',
   ].join('\n'), 'utf8');
 
-  const cap = YT.resolverCapitulos(config.capitulos, { mapa, transcripciones });
+  // Sin capítulos elegidos, los temas del guion que se marcaron al grabar.
+  const deTemas = !(config.capitulos || []).length;
+  const cap = YT.resolverCapitulos(deTemas
+    ? YT.capitulosDeTemas(mapa, partes.flatMap((p) => AU.marcasEnVivo(p, r.montaje).filter((m) => m.tipo === 'tema').map((m) => ({ parte: Number(p.id), t: m.desde, titulo: m.texto }))))
+    : config.capitulos, { mapa, transcripciones });
+  if (deTemas && cap.capitulos.length) cap.avisos.push('los capítulos salen de los temas marcados al grabar: revisa títulos y tiempos (para cambiarlos, «capitulos» en el episodio.json del episodio)');
   const yt = config.youtube || {};
   const texto = YT.descripcion({ resumen: config.resumen, capitulos: cap.capitulos, pie: yt.pie });
   fs.writeFileSync(path.join(r.entrega, `${nombre}.descripcion.txt`), `${texto}\n`, 'utf8');
@@ -1978,7 +1993,7 @@ function cmdShorts(args) {
     for (const m of AU.marcasEnVivo(parte, r.montaje)) {
       if (m.tipo !== 'bueno') continue;
       const t = YT.aFinal(mapa, Number(parte.id), m.desde)[0];
-      if (t !== undefined) momentos.push({ t, nombre: m.nombre });
+      if (t !== undefined) momentos.push({ t, nombre: m.nombre, texto: m.texto });
     }
   }
   const num = (v, d) => (v !== undefined && Number.isFinite(Number(v)) ? Number(v) : d);
@@ -1998,13 +2013,15 @@ function cmdShorts(args) {
   const lista = [];
   const compositing = compositingThatLoads().service;
   const docVersion = elegirFormato(args.flags['doc-version']).docVersion;
+  const { encuadres, notas } = SH.encuadresDe(final, rangos, config.encuadre);
+  for (const n of notas) console.log(`  encuadre ${n}`);
   AU.marcarFase(r, 'shorts', `${rangos.length} short(s)`);
   for (const [i, x] of rangos.entries()) {
     const salida = path.join(r.entrega, 'shorts', `${nombre}-short-${i + 1}.mp4`);
     console.log(`short ${i + 1}: ${segundosAReloj(x.desde)} → ${segundosAReloj(x.hasta)} (${(x.hasta - x.desde).toFixed(0)} s) · ${x.motivo}`);
     const res = SH.hacerShort({
       final, media: byId, desde: x.desde, hasta: x.hasta, palabras, dir: path.join(r.montaje, 'shorts'), salida,
-      melt: M.comandoMelt(melt), compositing, docVersion,
+      melt: M.comandoMelt(melt), compositing, docVersion, encuadres,
       // Con el mismo color y sonido que el episodio (antes salían sin color y sin el compresor).
       filtrosVideo: EP.filtrosVideo(config), filtrosAudio: EP.filtrosAudio(config), etiquetasColor: EP.COLOR_HD.etiquetas, filtroColor: EP.COLOR_HD.filtro, // los verticales de melt son HD
     });

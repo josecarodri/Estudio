@@ -72,9 +72,12 @@ Corto a propósito: lo vigente y lo pendiente. El proceso está en el skill `/ep
 4. (Opcional) Aviso en el móvil: instalar ntfy y poner el tema en `avisos.ntfy` del `episodio.json` del equipo.
 5. Preguntar el pie de YouTube (equipo) si aún falta; mirar `estado` tras el render para decidir si subir
    `render.hilos`; comprobar que no salen avisos ⚠ de cámara en material bueno.
-6. Color base por cámara; quitar ruido (opción `quitarRuido`, sin probar); encuadre de los shorts por persona (hoy,
-   por el centro).
+6. Color base por cámara; quitar ruido (opción `quitarRuido`, sin probar). El encuadre de los shorts ya va
+   por persona (2026-12-21): solo por el movimiento de la imagen, o fijo con `encuadre: { "jc": 0.42 }` en el
+   `episodio.json` del equipo. Falta verlo con material real.
 7. Que Jose mire el color en la revisión (matriz BT.709 bien desde el 2026-10-08; si lo ve menos cálido, se ajusta
    `color`).
-8. Estudio: que la página reclame de IndexedDB los tramos de páginas cerradas (`jc`, `jc-2`) que el servidor ya
-   tiene. El 2026-11-18 quedaban 12 GB del episodio del 2026-11-08 (ver «Episodio del 2026-11-15»).
+8. Hecho el 2026-12-21 (probado en Chromium, falta verlo en Edge): la página borra sola de IndexedDB los tramos de
+   páginas cerradas que el servidor ya tiene. Tras la próxima caída, mirar `almacen-reclamado` en el registro.
+9. Estrenar lo del 2026-12-21 en Edge + iPad: prueba de 10 s, resultado al parar, guion, aviso de auriculares, copia
+   (`COPIA_DIR`) y `preparar` solo. En el registro: `revision`, `eco-en-micro`, `copia-hecha`, `preparar-fin`.

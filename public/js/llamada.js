@@ -268,7 +268,110 @@
       + 'Cuando puedan, pulsen Detener y vuelvan a Grabar: al editar se une como otra parte.';
   }
 
+  /**
+   * Aviso de espacio. `discoLibre`: bytes libres en el PC del estudio (null si no se sabe); `propio`: lo que dice
+   * el navegador de este dispositivo ({ quota, usage }), donde espera lo que aún no se ha subido. Grabando solo
+   * avisa si el disco del PC está a punto de llenarse. '' si hay de sobra.
+   */
+  function avisoDeEspacio({ discoLibre, propio, grabando }) {
+    const GB = 2 ** 30;
+    const gb = (n) => (n / GB).toFixed(1).replace('.', ',');
+    if (Number.isFinite(discoLibre) && discoLibre < (grabando ? 3 : 20) * GB) {
+      return `⚠ En el disco del PC del estudio quedan ${gb(discoLibre)} GB. ${grabando ? 'Libera espacio ya: si se llena, la grabación deja de guardarse ahí.' : 'Un episodio ocupa unos 10 GB: libera espacio antes de grabar.'}`;
+    }
+    const libre = propio && Number.isFinite(propio.quota) && Number.isFinite(propio.usage) ? propio.quota - propio.usage : null;
+    if (!grabando && libre !== null && libre < 5 * GB) {
+      return `⚠ A este dispositivo le quedan ${gb(libre)} GB para guardar la grabación mientras se sube. Libera espacio si puedes.`;
+    }
+    return '';
+  }
+
+  // Medir la producción local, independiente del ritmo de subida y del
+  // nivel de voz. Un micro silenciado sigue generando muestras válidas.
+  function saludGrabacion({ ahora, inicio, audio, micro, camara, ultimoPCM, videos, fallo }) {
+    if (fallo) return 'fallo al iniciar';
+    if (ahora < inicio) return 'preparando';
+    if (audio !== 'running') return 'audio suspendido';
+    if (!micro || micro.readyState !== 'live' || micro.muted) return 'micro sin señal';
+    if (!camara || camara.readyState !== 'live' || camara.muted) return 'cámara sin señal';
+    if (!videos.length) return 'sin grabador';
+    const esperando = ahora - inicio < 6000;
+    if (ultimoPCM == null || ahora - ultimoPCM > 3000) return esperando && ultimoPCM == null ? 'comprobando' : 'sin datos WAV';
+    for (const v of videos) {
+      if (v.error) return 'error de ' + v.tipo;
+      if (!v.activo || v.ultimo == null || ahora - v.ultimo > 6000) {
+        return esperando && v.ultimo == null ? 'comprobando' : 'sin datos de ' + v.tipo;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * ¿Se cuela la voz del otro en este micro (sin auriculares)? `tramos`: cada 100 ms, { rms, otro } en dB: el nivel de
+   * mi micro y el de lo que me llega de la otra persona. Si se cuela, mi micro repite su dibujo un instante después.
+   * Que hablemos por turnos o a la vez no se parece a eso; y si lo que va primero es mi voz, el eco es suyo.
+   */
+  function fugaDeAudio(tramos) {
+    const x = (tramos || []).filter((t) => Number.isFinite(t.otro));
+    if (x.length < 100) return false;
+    const otro = x.map((t) => Math.max(-60, t.otro));
+    const mio = x.map((t) => Math.max(-75, t.rms));
+    const suena = otro.filter((v) => v > -45).length;
+    if (suena < 30 || suena > x.length * 0.95) return false;
+    const suelo = [...mio].sort((a, b) => a - b)[Math.floor(mio.length * 0.1)];
+    let mejor = { r: 0, retardo: 0 };
+    for (let retardo = -6; retardo <= 6; retardo++) {
+      let n = 0; let sa = 0; let sb = 0; let saa = 0; let sbb = 0; let sab = 0;
+      for (let i = Math.max(0, -retardo); i < otro.length && i + retardo < mio.length; i++) {
+        const a = otro[i]; const b = mio[i + retardo];
+        n++; sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b;
+      }
+      const d = Math.sqrt((n * saa - sa * sa) * (n * sbb - sb * sb));
+      const r = d > 0 ? (n * sab - sa * sb) / d : 0;
+      if (r > mejor.r) mejor = { r, retardo };
+    }
+    if (mejor.r < 0.75 || mejor.retardo < 0) return false;
+    let subida = 0; let n = 0;
+    otro.forEach((v, i) => { if (v > -45 && i + mejor.retardo < mio.length) { subida += mio[i + mejor.retardo] - suelo; n++; } });
+    return subida / n > 8;
+  }
+
+  /** El aviso de lo anterior: en la imagen propia, o en la del otro si se da su `nombre`. */
+  function avisoDeEco(eco, { nombre } = {}) {
+    if (!eco) return '';
+    return nombre ? `🎧 Tu voz se cuela en el micro de ${nombre}: que se ponga auriculares` : '🎧 La voz de la otra persona se cuela en tu micro: ponte auriculares';
+  }
+
+  const MOMENTO = { esperando: 'Terminando de subir…', bien: '✓ Todo bien', avisos: '⚠ Hay algo que mirar', mal: '✗ Algo salió mal' };
+  /** Lo que se enseña al parar: { titulo, detalle } a partir de la respuesta de /revision. */
+  function textoDeRevision(r) {
+    const que = r.prueba ? 'Prueba: ' : 'Grabación: ';
+    let detalle = '';
+    if (r.estado === 'esperando') {
+      const porNombre = {};
+      for (const f of r.faltan || []) (porNombre[f.nombre] = porNombre[f.nombre] || []).push(f.pista);
+      detalle = Object.entries(porNombre).map(([n, p]) => `${n}: ${p.join(', ')}`).join(' · ');
+      detalle = `${detalle ? `Falta ${detalle}. ` : ''}No cierren la página.`;
+    } else if (r.prueba) {
+      detalle = r.estado === 'bien' ? 'Se grabó imagen, voz y pitido de los dos. Escúchalo y, si suena bien, ya pueden grabar.' : 'Míralo antes de grabar el episodio.';
+    } else {
+      detalle = r.estado === 'bien' ? 'Está todo en el PC. Ya pueden cerrar esta página.' : 'Lo grabado está en el PC. Miren esto antes de cerrar.';
+    }
+    return { titulo: que + (MOMENTO[r.estado] || r.estado), detalle };
+  }
+
+  /** Lo que hace el PC después (copia y preparación del episodio), en una frase. '' si no hay nada que contar. */
+  function textoDeDespues(d) {
+    if (!d) return '';
+    const copia = { pendiente: 'Copia de seguridad: en espera', copiando: 'Copia de seguridad: copiando…', hecha: '✓ Copia de seguridad hecha', error: `⚠ Copia de seguridad: ${d.error}` }[d.copia];
+    const prep = { pendiente: 'el episodio se prepara solo cuando salgan de la sala', preparando: 'preparando el episodio para editar…', hecho: '✓ episodio preparado para editar', error: '⚠ el episodio no se pudo preparar solo (mira la carpeta logs)', 'a mano': 'el episodio hay que prepararlo a mano: hay pistas incompletas' }[d.preparar];
+    const quedaTrabajo = ['pendiente', 'copiando'].includes(d.copia) || ['pendiente', 'preparando'].includes(d.preparar);
+    return [copia, prep].filter(Boolean).join(' · ') + (quedaTrabajo ? '. El PC del estudio tiene que seguir encendido y con el estudio abierto.' : '');
+  }
+
   const api = {
+    fugaDeAudio, avisoDeEco, textoDeRevision, textoDeDespues,
+    saludGrabacion, avisoDeEspacio,
     viva, alEntrarOtro, alVolver, ofertaNueva, esDeLlamadaAnterior, ofreceYo, alPedirReinicio, alVigilarLlamada,
     recuperacionVigente, alRecibirGrabacion, esPronto, estadoDelOtro, avisoDeMarca, textoBotonCorte,
     nivelDelMicro, avisoDeMicro, avisoDeLimite, dispositivoGuardado, esMicroDeWebcam, avisoDeMicroWebcam,

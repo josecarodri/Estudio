@@ -363,7 +363,8 @@ min: cómo empieza y sus palabras más repetidas, para elegir capítulos), `<epi
 mostraría). El pie de la descripción y las etiquetas son del equipo: `"youtube": { "pie": "…", "etiquetas": [] }`.
 `episodio` lo hace solo al final si ya están las transcripciones.
 
-**Shorts.** `shorts <carpeta>` hace uno vertical (1080x1920) por cada ★ marcada al grabar, con los 40 s de antes
+**Shorts.** El recorte sigue a la persona (por el movimiento de la imagen; para fijarlo, `"encuadre": { "jc": 0.42 }`
+en el `episodio.json` del equipo: 0 es el borde izquierdo y 1 el derecho). `shorts <carpeta>` hace uno vertical (1080x1920) por cada ★ marcada al grabar, con los 40 s de antes
 de la marca y 8 de después, ajustados a frases (o los de `shorts` en el `episodio.json` del episodio:
 `{ "desde", "hasta" }` en minutos del vídeo final, o `{ "frase", "segundos" }`), como mucho 90 s. Sale del montaje
 final, con lo ya cortado y disimulado: cada cámara recortada por el centro para llenar el alto (zoom

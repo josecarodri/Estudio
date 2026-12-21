@@ -172,3 +172,17 @@ test('un WebM de vídeo que quedó suelto en originales/ se convierte ahí y se 
   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'session.json'), 'utf8')).tracks.a.file, 'jc_llamada.mp4');
   assert.deepStrictEqual(EP.convertirWebmSueltos(originales), [], 'la segunda vez no hay nada que hacer');
 });
+
+test('al importar VP8 se conserva el original y el audio Opus', { skip: !hayFfmpeg }, () => {
+  const dir = tmp();
+  const webm = path.join(dir, 'jc_camara.webm');
+  const mp4 = path.join(dir, 'jc_camara.mp4');
+  const hecho = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=128x72:r=30',
+    '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '1', '-c:v', 'libvpx', '-c:a', 'libopus', webm]);
+  assert.equal(hecho.status, 0, String(hecho.stderr));
+  const antes = fs.readFileSync(webm);
+  assert.equal(EP.webmAMp4(webm, mp4).salida, mp4);
+  assert.deepEqual(fs.readFileSync(webm), antes);
+  const info = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_name', '-of', 'json', mp4]);
+  assert.deepEqual(JSON.parse(info.stdout).streams.map(s => s.codec_name), ['h264', 'opus']);
+});
