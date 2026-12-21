@@ -238,7 +238,42 @@ function syncFiles(files, reference, options) {
   return { byFile, reference, referenceSeconds: refEnv.seconds };
 }
 
+// Medir sobre dos grabaciones LOCALES de una misma voz. La latencia de
+// la llamada puede cambiar sin que haya deriva entre cámara y micrófono.
+function medirDeriva(camara, micro, desfase) {
+  const lag = Math.round(desfase * BIN_HZ);
+  const inicio = Math.max(0, -lag);
+  const fin = Math.min(micro.length, camara.length - lag);
+  const ventana = 60 * BIN_HZ;
+  if (fin - inicio < 5 * ventana) return null;
+  const puntos = [];
+  const n = Math.min(9, Math.floor((fin - inicio) / ventana));
+  for (let i = 0; i < n; i++) {
+    const a = inicio + Math.round(i * (fin - inicio - ventana) / (n - 1));
+    const medida = offsetBetween(camara.subarray(a + lag, a + lag + ventana), micro.subarray(a, a + ventana));
+    if (medida.confidence < 6 || Math.abs(medida.seconds) > 2) continue;
+    puntos.push({ t: (a + ventana / 2) / BIN_HZ, ms: (lag / BIN_HZ + medida.seconds) * 1000 });
+  }
+  const duracion = (fin - inicio) / BIN_HZ;
+  if (puntos.length < 4 || puntos.at(-1).t - puntos[0].t < 0.6 * duracion) return { puntos, fiable: false };
+  // Mediana de pendientes por pares para tolerar una ventana atípica.
+  const pendientes = [];
+  for (const [i, a] of puntos.entries()) {
+    for (const b of puntos.slice(i + 1)) pendientes.push((b.ms - a.ms) / (b.t - a.t));
+  }
+  const mediana = (xs) => {
+    xs.sort((a, b) => a - b);
+    return (xs[Math.floor(xs.length / 2)] + xs[Math.floor((xs.length - 1) / 2)]) / 2;
+  };
+  const pendiente = mediana(pendientes);
+  const origen = mediana(puntos.map(p => p.ms - pendiente * p.t));
+  const coherentes = puntos.filter(p => Math.abs(p.ms - origen - pendiente * p.t) <= 15);
+  return { puntos, fiable: coherentes.length >= 0.75 * puntos.length,
+    cambioMs: pendiente * duracion, ppm: pendiente * 1000 };
+}
+
 module.exports = {
+  medirDeriva,
   SAMPLE_RATE,
   BIN_HZ,
   ANALYZE_SECONDS,

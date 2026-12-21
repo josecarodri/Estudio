@@ -237,7 +237,7 @@ function estado(carpeta) {
 function huellaDeParte(parte, cfg) {
   const archivos = parte.archivos.map((f) => { const s = fs.statSync(f); return [path.basename(f), s.size, Math.round(s.mtimeMs)]; });
   // v: versión del reparto de cámaras; se sube cuando cambia cómo se calcula (v2: el plano mínimo se cumple siempre).
-  const ajustes = { desde: cfg.desde, hasta: cfg.hasta, audioOffset: cfg.audioOffset, minShot: cfg.minShot, lufs: cfg.lufsMicros, v: 2 };
+  const ajustes = { desde: cfg.desde, hasta: cfg.hasta, audioOffset: cfg.audioOffset, minShot: cfg.minShot, lufs: cfg.lufsMicros, v: 3 };
   return crypto.createHash('sha1').update(JSON.stringify({ archivos, ajustes })).digest('hex').slice(0, 16);
 }
 
@@ -322,7 +322,7 @@ function sueloDeRuido(archivo) {
  * página) mientras esa persona seguía hablando, la llamada dice «silencio» y no lo es: se quitaría
  * algo que se dijo. Antes de quitar un silencio se mira en los micros: si alguno tiene voz (más de
  * `minimoVoz` s claramente por encima de su ruido de fondo), ese silencio se deja y se avisa.
- * `tramos` en segundos de la llamada; devuelve { quedan, descartados }.
+ * `tramos` en segundos de la llamada; devuelve { quedan, descartados, revisar }.
  */
 function confirmarSilencios(receta, tramos, opciones) {
   const o = opciones || {};
@@ -333,7 +333,7 @@ function confirmarSilencios(receta, tramos, opciones) {
   const micros = receta.edit.filter((e) => e.audioTrack).map((e) => {
     const media = (receta.media || []).find((m) => m.id === e.clip);
     // Segundo de la llamada en el que empieza el archivo: así se pasa de un reloj al otro.
-    return media && { e, archivo: media.path, desfase: origen + e.at / fps - (e.in || 0) / fps };
+    return { e, archivo: media?.path, desfase: origen + e.at / fps - (e.in || 0) / fps };
   }).filter(Boolean);
   const suelos = new Map();
   const umbralDe = (archivo) => {
@@ -346,25 +346,35 @@ function confirmarSilencios(receta, tramos, opciones) {
   };
   const quedan = [];
   const descartados = [];
+  const revisar = [];
   for (const t of tramos) {
+    let incompleto = false;
+    let leidos = 0;
     let voz = null;
     for (const m of micros) {
       const desde = Math.max(t.desde, origen + m.e.at / fps);
       const hasta = Math.min(t.hasta, origen + (m.e.at + m.e.duration) / fps);
-      if (hasta - desde < minimoVoz) continue;
+      if (hasta <= desde) continue;
+      if (!m.archivo) { incompleto = true; continue; }
       const umbral = umbralDe(m.archivo);
       const x = umbral === null ? null : A.pcm(m.archivo, desde - m.desfase, hasta - desde);
-      if (!x) continue;
+      // PCM de 16 kHz. Una lectura parcial tampoco confirma un silencio.
+      if (!x?.length || x.length < Math.floor((hasta - desde) * 16000) - 1) {
+        incompleto = true;
+        continue;
+      }
+      leidos++;
       const segundos = A.energia(x).filter((db) => db > umbral).length * 0.05;
-      if (segundos >= minimoVoz) {
+      if (segundos >= minimoVoz || (hasta - desde < minimoVoz && segundos > 0)) {
         voz = { micro: m.e.clip.replace(/^(p\d+_)?mic_/, ''), segundos };
         break;
       }
     }
     if (voz) descartados.push({ ...t, ...voz });
+    else if (incompleto || !leidos) revisar.push(t);
     else quedan.push(t);
   }
-  return { quedan, descartados };
+  return { quedan, descartados, revisar };
 }
 
 function tiempoASeg(v) {
@@ -378,7 +388,7 @@ function analizar(carpeta, flags) {
   const r = EP.rutas(carpeta);
   if (!existe(r.originales)) throw new Error(`no existe ${r.originales}`);
   const { config } = EP.cargarConfig(r.base);
-  for (const n of EP.convertirWebmSueltos(r.originales)) console.log(`convertido a MP4 (sin recodificar): ${n}`);
+  for (const n of EP.convertirWebmSueltos(r.originales)) console.log(`convertido a MP4: ${n}`);
   const partes = EP.agruparPartes(r.originales);
   if (!partes.length) throw new Error('no hay archivos en originales/');
   fs.mkdirSync(r.montaje, { recursive: true });

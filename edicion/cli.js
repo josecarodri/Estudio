@@ -822,6 +822,13 @@ function cmdMulticam(args) {
       const ms = nudge(persona.id) || nudge(personaBase(persona.id));
       offsets[persona.mic] = offsets[persona.cam] + r.seconds + ms / 1000;
       confianzas[persona.mic] = r.confidence;
+      const deriva = SY.medirDeriva(envs[persona.cam].envelope, envs[persona.mic].envelope, r.seconds);
+      if (deriva && !deriva.fiable) console.log(`  ⚠ ${persona.id} · faltan ventanas fiables para medir la deriva. Revisá la sincronía.`);
+      else if (deriva) {
+        const alerta = Math.abs(deriva.cambioMs) >= 1000 / fps;
+        console.log(`  ${persona.id} · variación estimada del desfase ${deriva.cambioMs.toFixed(1)} ms (${deriva.ppm.toFixed(1)} ppm)`
+          + (alerta ? ' ⚠ Revisá el inicio y el final. Solo se aplica el desfase global.' : ''));
+      }
       console.log(`  ${MC.nombreBase(persona.mic).padEnd(22)} ${r.seconds >= 0 ? '+' : ''}${r.seconds.toFixed(3)}s` +
         ` respecto a ${MC.nombreBase(persona.cam)} · confianza ${r.confidence.toFixed(1)}` +
         `${r.confidence >= 5 ? '' : '  <-- POCO FIABLE'}` +
@@ -1217,7 +1224,7 @@ function cmdEpisodio(args) {
   const { config } = cargada;
   mostrarConfig(cargada);
 
-  for (const n of EP.convertirWebmSueltos(r.originales)) console.log(`convertido a MP4 (sin recodificar): ${n}`);
+  for (const n of EP.convertirWebmSueltos(r.originales)) console.log(`convertido a MP4: ${n}`);
   const partes = EP.agruparPartes(r.originales);
   if (!partes.length) throw new Error(`no hay archivos de vídeo ni audio en ${r.originales}.`);
   mostrarPartes(partes);
@@ -1362,6 +1369,9 @@ function cmdEpisodio(args) {
         for (const d of conf.descartados) {
           console.log(`    no se corta ${segundosAReloj(d.desde)} → ${segundosAReloj(d.hasta)}: la llamada calla, pero en el micro de ${d.micro} hay ${d.segundos.toFixed(1)} s de voz (¿se cortó la llamada?)`);
         }
+        for (const t of conf.revisar || []) {
+          console.log(`  ⚠ Se conserva ${segundosAReloj(t.desde)} → ${segundosAReloj(t.hasta)} porque no se pudo comprobar el audio. Revisá el tramo.`);
+        }
         tramos.push(...conf.quedan.map((t) => ({ ...t, motivo: 'silencio' })));
       }
     }
@@ -1438,9 +1448,8 @@ function cmdEpisodio(args) {
         console.log(`    ${segundosAReloj(t.desde)} → ${segundosAReloj(t.hasta)}`);
       }
     }
+    receta = CUT.insertarEnOriginal(receta, recetaSinCortar, tramos, insertados);
     for (const ins of insertados) {
-      const pos = CUT.posicionTrasCortes(recetaSinCortar, tramos, ins.antes);
-      receta = CUT.insertarTramo(receta, ins.tramo, pos, '');
       console.log(`  insertado: ${segundosAReloj(ins.desde)} → ${segundosAReloj(ins.hasta)} (${(ins.tramo.frames / Number(receta.project.fps)).toFixed(1)} s) antes de ${segundosAReloj(ins.antes)}`);
     }
     fs.writeFileSync(path.join(carpetaParte, 'multicam-cortado.json'), `${JSON.stringify(receta, null, 2)}\n`, 'utf8');
