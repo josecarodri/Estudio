@@ -62,6 +62,8 @@ async function cloudflareTurn() {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ttl: 24 * 3600 }),
+    // Con tiempo máximo: si Cloudflare no contesta, «Entrar» no se queda esperando.
+    signal: AbortSignal.timeout(8000),
   });
   if (!r.ok) throw new Error(`Cloudflare TURN respondió ${r.status}`);
   const j = await r.json();
@@ -170,6 +172,8 @@ async function guardarProgreso(file, datos) {
 }
 
 function loadSession(room, id) {
+  // El identificador llega de las páginas: solo vale un nombre de carpeta, nunca una ruta («../…»).
+  if (!id || id === '.' || id === '..' || /[/\\]/.test(id)) return null;
   const key = `${room}/${id}`;
   if (sessions.has(key)) return sessions.get(key);
   const file = path.join(sessionDir(room, id), 'session.json');
@@ -183,6 +187,30 @@ function loadSession(room, id) {
   const s = { ...datos, dir: sessionDir(room, id) };
   sessions.set(key, s);
   return s;
+}
+
+/** Bytes libres en el disco de las grabaciones, o null si no se puede saber. Se mira cada 10 s como mucho. */
+let disco = { at: 0, libre: null };
+async function discoLibre() {
+  if (Date.now() - disco.at < 10000) return disco.libre;
+  let libre = null;
+  try { const st = await fs.promises.statfs(REC_DIR); libre = st.bavail * st.bsize; } catch { /* Node antiguo o sin carpeta */ }
+  disco = { at: Date.now(), libre };
+  return libre;
+}
+
+/**
+ * Cuántos trozos de una pista están guardados de verdad (0 si no consta o si el archivo no cuadra con lo
+ * apuntado). Solo mira: no registra ni toca nada, así vale para sesiones viejas.
+ */
+function trozosGuardados(s, trackId) {
+  const pista = s && Object.hasOwn(s.tracks, trackId) ? s.tracks[trackId] : null;
+  if (!pista) return 0;
+  try {
+    const p = JSON.parse(fs.readFileSync(path.join(s.dir, `.${pista.file}.seq`), 'utf8'));
+    const tam = fs.statSync(path.join(s.dir, pista.file)).size;
+    return Number.isInteger(p.nextSeq) && tam >= (pista.format === 'wav' ? 44 : 0) + p.bytes ? p.nextSeq : 0;
+  } catch { return 0; }
 }
 
 // ---------------------------------------------------------------- utilidades HTTP
@@ -260,7 +288,7 @@ async function handle(req, res) {
   if (parts[1] === 'config') {
     // La clave solo se entrega en el PC del estudio (para construir el enlace de invitación).
     const accessKey = isLocalRequest(req) ? ACCESS_KEY : undefined;
-    return json(res, 200, { iceServers: await iceServers(), turn: hasTurn(), publicUrl, accessKey });
+    return json(res, 200, { iceServers: await iceServers(), turn: hasTurn(), publicUrl, accessKey, discoLibre: await discoLibre() });
   }
 
   // /api/rooms/:room/...
@@ -271,7 +299,7 @@ async function handle(req, res) {
 
     // Estado de la grabación de la sala. Las páginas lo consultan cada pocos segundos por si se
     // perdieron la orden de grabar o de parar (un corte de su conexión justo en ese momento).
-    if (action === 'sesion' && req.method === 'GET') return json(res, 200, { session: room.session, now: now() });
+    if (action === 'sesion' && req.method === 'GET') return json(res, 200, { session: room.session, now: now(), discoLibre: await discoLibre() });
 
     if (action === 'signal' && req.method === 'POST') {
       const msg = await readJson(req);
@@ -517,6 +545,12 @@ async function handle(req, res) {
     return json(res, 200, { ok: true, nextSeq: t.nextSeq, bytes: t.bytes });
   }
 
+  // GET /api/tracks/guardado — para que la página borre de su almacén lo que ya está entero aquí.
+  if (parts[1] === 'tracks' && parts[2] === 'guardado' && req.method === 'GET') {
+    const s = loadSession(slug(url.searchParams.get('room'), 'sala'), url.searchParams.get('session'));
+    return json(res, 200, { trozos: trozosGuardados(s, url.searchParams.get('track')) });
+  }
+
   // POST /api/tracks/start — hora a la que empezó de verdad una pista. Se manda en cuanto se sabe (y no
   // solo al cerrarla) para que quede aunque la página muera: el editor la usa para situar los tramos.
   if (parts[1] === 'tracks' && parts[2] === 'start' && req.method === 'POST') {
@@ -587,7 +621,7 @@ function attachSignaling(server, { requireKey = false } = {}) {
     const url = new URL(req.url, 'http://x');
     const m = /^\/api\/rooms\/([^/]+)\/ws$/.exec(url.pathname);
     if (requireKey) req.viaPublic = true;
-    if (!m || (requireKey && !hasValidKey(req, url))) {
+    if (!m || (requireKey ? !hasValidKey(req, url) : !esDeEstePc(req))) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }
@@ -646,7 +680,8 @@ function onPeerSocket(ws, rawRoom, params, req) {
     slog('ws-abierto', { sala: roomName, peer: id, nombre: name, dispositivo: device, ua: req.headers['user-agent'] });
   }
   // Quien abre la sala en este mismo PC recibe el enlace de invitación ya copiado en el portapapeles.
-  const inviteCopied = room.peers.size === 1 && isLocalRequest(req) && publicUrl
+  // Solo al entrar, no en cada reconexión: pisaría lo que haya copiado mientras tanto.
+  const inviteCopied = !existing && room.peers.size === 1 && isLocalRequest(req) && publicUrl
     ? copyToClipboard(inviteLink(roomName)) : false;
   send(peer, 'welcome', { id, room: roomName, peers: peerList(room).filter((p) => p.id !== id), session: room.session, inviteCopied, volvio });
   broadcast(room, 'peer-joined', { id, name: peer.name, device: peer.device, volvio }, id);
@@ -764,7 +799,19 @@ function inviteLink(room) {
   return `${publicUrl}/?sala=${encodeURIComponent(room)}&k=${encodeURIComponent(ACCESS_KEY)}`;
 }
 
+/*
+ * El puerto del propio PC no pide clave, así que solo vale abierto como localhost: otra web abierta en el PC no
+ * debe poder mandarle órdenes (Origin ajeno) ni llegar con un dominio que apunte a 127.0.0.1 (Host ajeno).
+ */
+function esDeEstePc(req) {
+  const local = (h) => /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(h || '');
+  if (!local(req.headers.host)) return false;
+  if (!req.headers.origin) return true;
+  try { return local(new URL(req.headers.origin).host); } catch { return false; }
+}
+
 function onRequest(req, res) {
+  if (!req.viaPublic && !esDeEstePc(req)) return forbidden(res, 'El estudio de este PC solo se abre como http://localhost.');
   handle(req, res).catch((err) => {
     if (!res.headersSent) json(res, err.status || 500, { error: err.message });
     else res.end();

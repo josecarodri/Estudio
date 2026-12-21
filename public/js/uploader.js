@@ -269,6 +269,29 @@
       await tx(db, 'tracks', 'readwrite', (s) => s.delete(this.key));
     }
 
+    /**
+     * Una pista de una página que se cerró grabando nunca llega a darse por terminada, aunque el servidor lo tenga
+     * todo: sus GB se quedaban aquí para siempre. Si el servidor confirma que tiene todos los trozos, se borra.
+     * No se toca si cambió hace poco (otra pestaña puede estar grabándola) ni si aún tiene un cierre por mandar.
+     * Devuelve true si la borró.
+     */
+    async reclamar({ ahora = Date.now(), quietaMs = 10 * 60 * 1000 } = {}) {
+      if (this.finishInfo || ahora - this.updatedAt < quietaMs) return false;
+      const db = await openDb();
+      if (!db) return false;
+      // Se cuentan los trozos que hay de verdad: la ficha puede ir por detrás si la página murió en ese momento.
+      const claves = await tx(db, 'chunks', 'readonly', (s) => s.getAllKeys(IDBKeyRange.bound(`${this.key}#`, `${this.key}#\uffff`)));
+      const ultima = claves.length ? Number(claves[claves.length - 1].split('#').pop()) + 1 : 0;
+      const hay = Math.max(this.count, ultima);
+      const q = new URLSearchParams({ room: this.info.room, session: this.info.session, track: this.trackId });
+      const r = await fetch(`/api/tracks/guardado?${q}`, { cache: 'no-store' });
+      if (!r.ok) return false;
+      const { trozos } = await r.json();
+      if (!hay || !(trozos >= hay)) return false;
+      await this.deleteLocal();
+      return true;
+    }
+
     /** Pistas que quedaron en el dispositivo (p. ej. se cerró la pestaña a mitad de subida). */
     static async listStored() {
       const db = await openDb();
@@ -279,6 +302,7 @@
         u.count = row.count; u.acked = 0; u.bytesTotal = row.bytesTotal;
         u.ackedPrevio = row.acked || 0;   // lo que confirmó el servidor entonces (para la copia)
         u.finishInfo = row.finishInfo; u.finished = row.finished;
+        u.updatedAt = row.updatedAt || 0;
         return u;
       });
     }

@@ -76,5 +76,5 @@ Corto a propósito: lo vigente y lo pendiente. El proceso está en el skill `/ep
    por el centro).
 7. Que Jose mire el color en la revisión (matriz BT.709 bien desde el 2026-10-08; si lo ve menos cálido, se ajusta
    `color`).
-8. Estudio: que la página reclame de IndexedDB los tramos de páginas cerradas (`jc`, `jc-2`) que el servidor ya
-   tiene. El 2026-11-18 quedaban 12 GB del episodio del 2026-11-08 (ver «Episodio del 2026-11-15»).
+8. Hecho el 2026-12-21 (probado en Chromium, falta verlo en Edge): la página borra sola de IndexedDB los tramos de
+   páginas cerradas que el servidor ya tiene. Tras la próxima caída, mirar `almacen-reclamado` en el registro.

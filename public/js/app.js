@@ -399,6 +399,7 @@
       state.publicUrl = cfg?.publicUrl || '';
       state.accessKey = cfg?.accessKey || '';
       state.hasTurn = !!cfg?.turn;
+      avisarEspacio(cfg?.discoLibre);
       state.clock = await Clock.sample(12);
     } finally {
       $('#btnJoin').disabled = false;
@@ -439,13 +440,30 @@
    * sesión que ya terminó. Se deja tiempo a la orden normal, que llega con cuenta atrás y pitido.
    */
   let vigilando = false;
+  /** Avisa si falta sitio: al entrar, para un episodio entero; grabando, si el disco del PC se está llenando. */
+  async function avisarEspacio(discoLibre) {
+    const grabando = !!state.rec;
+    try {
+      // Que el navegador no borre lo guardado si el dispositivo anda justo de espacio.
+      if (!grabando) navigator.storage?.persist?.().catch(() => {});
+      const propio = grabando ? null : await navigator.storage?.estimate?.();
+      const aviso = Llamada.avisoDeEspacio({ discoLibre, propio, grabando });
+      // Grabando se mira cada 5 s: se repite como mucho una vez por minuto.
+      if (!aviso || (grabando && localNow() - (avisarEspacio.ultimo || 0) < 60000)) return;
+      if (grabando) avisarEspacio.ultimo = localNow();
+      Registro.anotar('espacio-justo', { aviso });
+      toast(aviso, grabando ? 'error' : 'warn', 15000);
+    } catch { /* sin datos de espacio: no se avisa */ }
+  }
+
   async function vigilarGrabacion() {
     if (vigilando || state.rec?.stopping) return;
     vigilando = true;
     try {
       const r = await fetch(`/api/rooms/${encodeURIComponent(state.room)}/sesion`, { cache: 'no-store' });
       if (!r.ok) return;
-      const { session } = await r.json();
+      const { session, discoLibre } = await r.json();
+      if (state.rec) avisarEspacio(discoLibre);
       aplicarMarcas(session);   // por si se perdió el aviso de un tramo ✂ abierto o cerrado
       const accion = Llamada.alRecibirGrabacion({ recuperando: false, grabando: !!state.rec, miSesion: state.rec?.session.id, sesion: session });
       if (accion === 'nada' || Llamada.esPronto({ accion, sesion: session, ahora: serverNow() })) return;
@@ -882,9 +900,12 @@
    */
   async function startRecording(sessionServidor, { tarde = false, retomada = false } = {}) {
     if (state.rec) return;
-    // Se libera el espacio de grabaciones anteriores ya subidas.
-    for (const u of state.uploaders.filter((x) => x.finished)) await u.deleteLocal().catch(() => {});
+    // Se libera el espacio de grabaciones anteriores ya subidas, sin esperar: borrar varios GB tarda, la segunda
+    // toma podía perderse el pitido y, como `state.rec` aún no estaba puesto, otra orden (la comprobación de cada
+    // 5 s, una reconexión) arrancaba una segunda grabación sobre los mismos archivos.
+    const subidas = state.uploaders.filter((u) => u.finished);
     state.uploaders = state.uploaders.filter((u) => !u.finished);
+    for (const u of subidas) u.deleteLocal().catch(() => {});
 
     const startLocal = tarde ? localNow() + 500 : sessionServidor.startAt - state.clock.offset;
     const beepLocal = tarde ? null : sessionServidor.beepAt - state.clock.offset;
@@ -1008,16 +1029,25 @@
       pcm.startedAtServer = pcm.session.startAt + (msg.time - pcm.startCtx) * 1000;
       pcm.uploader.anotarInicio(pcm.startedAtServer);
     } else if (msg.type === 'data') {
+      if (pcm.cerrado) return;
       pcm.parts.push(msg.samples);
       pcm.samples += msg.samples.length;
       if (pcm.samples >= state.ctx.sampleRate) flushPcm(pcm);   // ~1 s por trozo
     } else if (msg.type === 'stopped') {
-      flushPcm(pcm);
-      const endedAtServer = pcm.startedAtServer + (pcm.total / state.ctx.sampleRate) * 1000;
-      pcm.uploader.finish(finishInfo(pcm.startedAtServer, endedAtServer, pcm.session.beepAt, pcm.endBeepAt));
-      pcm.node.disconnect(); pcm.sink.disconnect();
-      try { state.audio.recBus.disconnect(pcm.node); } catch { /* ya desconectado */ }
+      cerrarPcm(pcm);
     }
+  }
+
+  /** Cierra el WAV: sube lo que quede y lo da por terminado. Una sola vez. */
+  function cerrarPcm(pcm) {
+    if (pcm.cerrado) return;
+    pcm.cerrado = true;
+    flushPcm(pcm);
+    const inicio = pcm.startedAtServer;
+    const endedAtServer = inicio === null ? null : inicio + (pcm.total / state.ctx.sampleRate) * 1000;
+    pcm.uploader.finish(finishInfo(inicio, endedAtServer, pcm.session.beepAt, pcm.endBeepAt));
+    pcm.node.disconnect(); pcm.sink.disconnect();
+    try { state.audio.recBus.disconnect(pcm.node); } catch { /* ya desconectado */ }
   }
 
   function flushPcm(pcm) {
@@ -1062,6 +1092,13 @@
       releaseWakeLock();
       setRecordingUi('idle');
       toast('Grabación terminada. Subiendo archivos…');
+      // Con el audio detenido (en el iPad: una llamada, Siri…) el aviso de parada del WAV no llega nunca y la
+      // pista se quedaba sin cerrar. Se le da un momento y se cierra con lo que haya.
+      setTimeout(() => {
+        if (!rec.worklet || rec.worklet.cerrado) return;
+        Registro.anotar('wav-cerrado-sin-aviso', { audio: state.ctx?.state });
+        cerrarPcm(rec.worklet);
+      }, 3000);
     }, Math.max(0, stopLocal - localNow()));
   }
 
@@ -1295,7 +1332,12 @@
     // Lo que el servidor ya confirmó entero se borra del dispositivo. Antes se quedaba para siempre: unos
     // 10 GB por episodio de 90 min en el disco del PC (y en el iPad, con el enlace fijo).
     for (const u of todas.filter((x) => x.finished)) await u.deleteLocal().catch(() => {});
-    const stored = todas.filter((u) => !u.finished);
+    const stored = [];
+    for (const u of todas.filter((x) => !x.finished)) {
+      // Lo de una página que se cerró grabando, si el servidor lo tiene entero, también se borra.
+      if (await u.reclamar().catch(() => false)) Registro.anotar('almacen-reclamado', { sesion: u.info.session, pista: u.info.kind, mb: Math.round((u.bytesTotal || 0) / 1048576) });
+      else stored.push(u);
+    }
     if (!stored.length) return;
     const box = $('#pending');
     box.hidden = false;
@@ -1371,6 +1413,8 @@
       $('#btnMute').classList.toggle('active', !t.enabled);
     });
     document.addEventListener('visibilitychange', () => {
+      // El navegador suelta el bloqueo de pantalla al ocultarse la página: al volver se pide otra vez.
+      if (!document.hidden && state.rec) requestWakeLock();
       if (document.hidden && state.rec && isIOS) toast('En iPad no salgas de Safari mientras grabas: la cámara se detiene.', 'warn');
     });
     $('#btnCorte').addEventListener('click', () => marcar('corte'));

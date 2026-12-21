@@ -316,3 +316,55 @@ test('una grabación abandonada hace rato no se recupera, y un session.json ileg
     assert.ok(ids.includes('2026-01-01_10-00-00') && !ids.includes('2026-01-02_10-00-00'));
   } finally { s.parar(); }
 });
+
+test('la sesión de una pista es un nombre de carpeta, nunca una ruta hacia otra', async () => {
+  const server = await listen();
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const { sesion, ws } = await grabando(base, 'ruta-a');
+    assert.strictEqual((await wav(base, 'ruta-b', `../ruta-a/${sesion}`)).status, 404);
+    assert.strictEqual((await wav(base, 'ruta-a', sesion)).status, 200);
+    ws.close();
+  } finally { server.closeAllConnections(); server.close(); }
+});
+
+test('el puerto del propio PC no atiende a otras webs ni a otros dominios', async () => {
+  const server = await listen();
+  const port = server.address().port;
+  const pedir = (headers, method = 'GET') => new Promise((resolve) => {
+    http.request({ host: '127.0.0.1', port, method, path: '/api/time', headers }, (res) => { res.resume(); resolve(res.statusCode); }).end();
+  });
+  const sala = (origin) => new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/rooms/ajena/ws?peer=x&name=X`, { origin });
+    abiertas.add(ws);
+    ws.on('open', () => { ws.close(); resolve(true); });
+    ws.on('error', () => resolve(false));
+  });
+  try {
+    assert.strictEqual(await pedir({}), 200);
+    assert.strictEqual(await pedir({ Host: `localhost:${port}`, Origin: `http://localhost:${port}` }), 200);
+    assert.strictEqual(await pedir({ Host: 'malo.example:8080' }), 403);
+    assert.strictEqual(await pedir({ Origin: 'https://otra-web.example' }, 'POST'), 403);
+    assert.strictEqual(await sala(`http://localhost:${port}`), true);
+    assert.strictEqual(await sala('https://otra-web.example'), false);
+  } finally { server.closeAllConnections(); server.close(); }
+});
+
+test('guardado: dice cuántos trozos hay de verdad, y 0 si el archivo no cuadra o no existe', async () => {
+  const server = await listen();
+  const port = server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  const guardado = async (sesion, pista = 'aaa-audio') => (await (await fetch(`${base}/api/tracks/guardado?room=guardado&session=${sesion}&track=${pista}`)).json()).trozos;
+  try {
+    const { sesion, ws } = await grabando(base, 'guardado');
+    const reg = await wav(base, 'guardado', sesion);
+    await envioLento(port, 'guardado', sesion, 0, Buffer.alloc(9600, 1), 1);
+    await envioLento(port, 'guardado', sesion, 1, Buffer.alloc(9600, 2), 1);
+    assert.strictEqual(await guardado(sesion), 2);
+    assert.strictEqual(await guardado(sesion, 'aaa-camara'), 0);
+    assert.strictEqual(await guardado('2020-01-01_00-00-00'), 0);
+    fs.truncateSync(path.join(process.env.GRABACIONES_DIR, 'guardado', sesion, reg.json.file), 5000);
+    assert.strictEqual(await guardado(sesion), 0, 'un archivo recortado no cuenta como guardado');
+    ws.close();
+  } finally { server.closeAllConnections(); server.close(); }
+});

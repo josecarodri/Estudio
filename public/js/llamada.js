@@ -268,7 +268,26 @@
       + 'Cuando puedan, pulsen Detener y vuelvan a Grabar: al editar se une como otra parte.';
   }
 
+  /**
+   * Aviso de espacio. `discoLibre`: bytes libres en el PC del estudio (null si no se sabe); `propio`: lo que dice
+   * el navegador de este dispositivo ({ quota, usage }), donde espera lo que aún no se ha subido. Grabando solo
+   * avisa si el disco del PC está a punto de llenarse. '' si hay de sobra.
+   */
+  function avisoDeEspacio({ discoLibre, propio, grabando }) {
+    const GB = 2 ** 30;
+    const gb = (n) => (n / GB).toFixed(1).replace('.', ',');
+    if (Number.isFinite(discoLibre) && discoLibre < (grabando ? 3 : 20) * GB) {
+      return `⚠ En el disco del PC del estudio quedan ${gb(discoLibre)} GB. ${grabando ? 'Libera espacio ya: si se llena, la grabación deja de guardarse ahí.' : 'Un episodio ocupa unos 10 GB: libera espacio antes de grabar.'}`;
+    }
+    const libre = propio && Number.isFinite(propio.quota) && Number.isFinite(propio.usage) ? propio.quota - propio.usage : null;
+    if (!grabando && libre !== null && libre < 5 * GB) {
+      return `⚠ A este dispositivo le quedan ${gb(libre)} GB para guardar la grabación mientras se sube. Libera espacio si puedes.`;
+    }
+    return '';
+  }
+
   const api = {
+    avisoDeEspacio,
     viva, alEntrarOtro, alVolver, ofertaNueva, esDeLlamadaAnterior, ofreceYo, alPedirReinicio, alVigilarLlamada,
     recuperacionVigente, alRecibirGrabacion, esPronto, estadoDelOtro, avisoDeMarca, textoBotonCorte,
     nivelDelMicro, avisoDeMicro, avisoDeLimite, dispositivoGuardado, esMicroDeWebcam, avisoDeMicroWebcam,

@@ -243,3 +243,12 @@ test('primera vez sin nada guardado: el predeterminado de Windows, y la lista si
   assert.deepStrictEqual(L.sinAlias(micros).map((d) => d.deviceId), ['w1', 'r1', 'a1']);
   assert.deepStrictEqual(L.sinAlias([micros[0]]).map((d) => d.deviceId), ['default'], 'si solo hay alias, se deja');
 });
+test('avisoDeEspacio: al entrar pide sitio para un episodio; grabando, solo si el disco se llena', () => {
+  const GB = 2 ** 30;
+  assert.strictEqual(L.avisoDeEspacio({ discoLibre: 200 * GB, propio: { quota: 100 * GB, usage: 0 } }), '');
+  assert.match(L.avisoDeEspacio({ discoLibre: 8 * GB }), /quedan 8,0 GB/);
+  assert.strictEqual(L.avisoDeEspacio({ discoLibre: 8 * GB, grabando: true }), '');
+  assert.match(L.avisoDeEspacio({ discoLibre: 2 * GB, grabando: true }), /Libera espacio ya/);
+  assert.match(L.avisoDeEspacio({ discoLibre: null, propio: { quota: 12 * GB, usage: 9 * GB } }), /3,0 GB/);
+  assert.strictEqual(L.avisoDeEspacio({ discoLibre: null }), '');
+});
