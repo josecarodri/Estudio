@@ -146,3 +146,10 @@ test('índice: cada tramo con cómo empieza y sus palabras más repetidas (sin l
   assert.match(linea, /· japón, viaje, fue|· japón, viaje/);
   assert.doesNotMatch(linea.split('·').pop(), /\bpues\b|\bporque\b/);
 });
+
+test('capítulos de los temas marcados: si el instante se cortó, lo primero que queda', () => {
+  const mapa = { fps: 10, tramos: [{ parte: 1, origen: 0, desde: 0, hasta: 1000, at: 0 }, { parte: 1, origen: 0, desde: 1200, hasta: 3000, at: 1000 }] };
+  const c = YT.capitulosDeTemas(mapa, [{ parte: 1, t: 5, titulo: 'Intro' }, { parte: 1, t: 110, titulo: 'Viaje' }, { parte: 1, t: 900, titulo: 'Fuera' }]);
+  assert.deepStrictEqual(c, [{ titulo: 'Intro', en: '5' }, { titulo: 'Viaje', en: '100' }]);
+  assert.deepStrictEqual(YT.resolverCapitulos(c, { mapa, transcripciones: [] }).capitulos, [{ t: 0, titulo: 'Intro' }, { t: 100, titulo: 'Viaje' }]);
+});

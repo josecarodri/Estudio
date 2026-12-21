@@ -18,6 +18,9 @@ const path = require('path');
 const { WebSocketServer } = require('ws');
 require('./lib/env').loadEnv(path.join(__dirname, '.env'));
 const { slug, sessionIdFromDate, wavHeader, fixWavHeader, chunkDecision, extFromMime } = require('./lib/core');
+const REV = require('./lib/revision');
+const GUION = require('./lib/guion');
+const { crearDespues } = require('./lib/despues');
 
 const HTTP_PORT = Number(process.env.PORT || 8080);
 // Puerto interno (solo 127.0.0.1) al que apuntan los túneles públicos (Cloudflare / Tailscale Funnel).
@@ -37,6 +40,10 @@ const graciaLimpiaMs = () => Number(process.env.GRACIA_LIMPIA_MS ?? 4000);
 const PINGS_SIN_RESPUESTA = Number(process.env.PINGS_SIN_RESPUESTA ?? 3);
 // Tras un reinicio del servidor, una grabación se da por «en marcha» si sus archivos crecían hace menos de esto.
 const RECUPERAR_MS = 15 * 60 * 1000;
+// La prueba previa graba esto (con claqueta y todo) y se para sola.
+const PRUEBA_MS = 10000;
+// Dónde se copia cada grabación al acabar (otro disco); vacío = sin copia.
+const COPIA_DIR = (process.env.COPIA_DIR || '').trim();
 
 // Registro en logs/estudio-AAAA-MM-DD.log: qué pasó y cuándo, para poder explicar una caída a posteriori.
 const { crearRegistro } = require('./lib/log');
@@ -106,13 +113,82 @@ function grabacionEnMarcha(roomName) {
   try {
     const id = fs.readdirSync(path.join(REC_DIR, roomName)).filter((n) => /^\d{4}-\d{2}-\d{2}_/.test(n)).sort().pop();
     const s = id && loadSession(roomName, id);
-    if (!s || s.stopAt || !Number.isFinite(s.startAt)) return null;
+    if (!s || s.prueba || s.stopAt || !Number.isFinite(s.startAt)) return null;
     const ultimo = Math.max(...fs.readdirSync(s.dir).map((f) => fs.statSync(path.join(s.dir, f)).mtimeMs));
     if (Date.now() - ultimo > RECUPERAR_MS) return null;
     const abierta = (s.marcas || []).find((m) => m.tipo === 'corte' && m.fin == null);
     slog('grabacion-recuperada', { sala: roomName, sesion: id, hace_s: (Date.now() - ultimo) / 1000 });
-    return { id, startAt: s.startAt, beepAt: s.beepAt, recording: true, ...(abierta ? { corteAbierto: { inicio: abierta.inicio, nombre: abierta.nombre } } : {}) };
+    return { id, startAt: s.startAt, beepAt: s.beepAt, recording: true, temas: temasDe(s), ...(abierta ? { corteAbierto: { inicio: abierta.inicio, nombre: abierta.nombre } } : {}) };
   } catch { return null; }
+}
+
+/** Los temas del guion ya empezados en esta sesión, en orden. */
+const temasDe = (s) => (s.marcas || []).filter((m) => m.tipo === 'tema').map((m) => m.texto);
+
+/** Para la grabación de la sala, para todos. Devuelve la sesión o null si no se estaba grabando. */
+function pararGrabacion(roomName, room, pedidaPor) {
+  if (!room.session?.recording) return null;
+  // Pitido final 1,5 s después de la orden (margen para que llegue por internet) y parada 1 s más tarde.
+  const t = now();
+  const endBeepAt = t + 1500;
+  const stopAt = t + 2500;
+  room.session = { ...room.session, recording: false, stopAt, endBeepAt, corteAbierto: null };
+  const s = sessions.get(`${roomName}/${room.session.id}`);
+  if (s) {
+    s.stopAt = stopAt; s.endBeepAt = endBeepAt;
+    // Un tramo «✂ cortar» que nadie cerró termina con la grabación.
+    for (const m of s.marcas || []) if (m.tipo === 'corte' && m.fin == null) { m.fin = stopAt; m.cerradoAlParar = true; }
+    saveSession(s);
+    despues.anotar(s, { preparar: true });
+  }
+  slog('grabacion-fin', { sala: roomName, sesion: room.session.id, pedida_por: pedidaPor });
+  broadcast(room, 'record-stop', room.session);
+  return room.session;
+}
+
+/** Páginas de la sala con conexión ahora mismo. */
+const conectados = (roomName) => new Set([...(rooms.get(roomName)?.peers.values() || [])].filter((p) => !p.ausente).map((p) => p.id));
+
+/** Sesiones guardadas de una sala. */
+function sesionesDeSala(roomName) {
+  try { return fs.readdirSync(path.join(REC_DIR, roomName)).map((id) => loadSession(roomName, id)).filter(Boolean); } catch { return []; }
+}
+
+// Copia a otro disco y preparación del episodio al acabar. Los turnos los da main().
+const despues = crearDespues({
+  recDir: REC_DIR, copiaDir: COPIA_DIR, preparar: process.env.PREPARAR_SOLO !== '0',
+  cli: path.join(ROOT, 'edicion', 'cli.js'), logDir: registro.carpeta(), slog,
+  grabando: () => [...rooms.values()].some((r) => r.session?.recording),
+  faltaSubir: (s) => now() < s.stopAt + 3000 || REV.pendientes(s, conectados(s.room)).length > 0,
+  sesionesDeSala, salaVacia: (sala) => !conectados(sala).size,
+});
+
+/** La revisión de una sesión parada. Se guarda: las dos páginas la piden varias veces y leer un WAV largo tarda. */
+const revisiones = new Map();
+async function revision(s) {
+  const huella = JSON.stringify([s.stopAt, Object.values(s.tracks).map((t) => [t.file, t.complete, t.bytes])]);
+  let r = revisiones.get(s.dir);
+  if (!r || r.huella !== huella) {
+    r = { huella, hecho: REV.revisar(s) };
+    revisiones.set(s.dir, r);
+    r.hecho.then((x) => slog('revision', { sala: s.room, sesion: s.id, estado: x.estado, problemas: x.personas.flatMap((p) => p.problemas.map((q) => `${p.nombre}: ${q.texto}`)).join(' | ') }),
+      () => revisiones.delete(s.dir));
+  }
+  return r.hecho;
+}
+
+/** Borra las pruebas de 10 s de hace más de un día (solo carpetas cuya session.json dice que son una prueba). */
+function limpiarPruebas() {
+  let salas = [];
+  try { salas = fs.readdirSync(REC_DIR, { withFileTypes: true }).filter((e) => e.isDirectory()); } catch { return; }
+  for (const sala of salas) {
+    for (const s of sesionesDeSala(sala.name)) {
+      if (s.prueba !== true || !(Date.now() - Date.parse(s.createdAt) > 24 * 3600e3)) continue;
+      fs.rmSync(s.dir, { recursive: true, force: true });
+      sessions.delete(`${sala.name}/${path.basename(s.dir)}`);
+      slog('prueba-borrada', { sala: sala.name, sesion: s.id });
+    }
+  }
 }
 
 /** Envía un evento a una persona; si está ausente (sin conexión) no se envía y devuelve false. */
@@ -329,6 +405,27 @@ async function handle(req, res) {
       return json(res, 200, { ok: true, n: eventos.length });
     }
 
+    // El guion compartido: los temas y las notas del episodio.
+    if (action === 'guion') {
+      const dir = path.join(REC_DIR, roomName);
+      if (req.method === 'GET') return json(res, 200, GUION.leer(dir));
+      const msg = await readJson(req);
+      const g = GUION.guardar(dir, msg);
+      if (!g) return json(res, 409, { error: 'La otra persona lo cambió antes', guion: GUION.leer(dir) });
+      broadcast(room, 'guion', { de: msg.from, guion: g });
+      return json(res, 200, g);
+    }
+
+    // Cómo quedó una grabación ya parada: la página lo pregunta hasta que está todo subido y revisado.
+    if (action === 'revision' && req.method === 'GET') {
+      const s = loadSession(roomName, url.searchParams.get('session'));
+      if (!s) return json(res, 404, { error: 'Sesión desconocida' });
+      if (room.session?.recording && room.session.id === s.id) return json(res, 409, { error: 'Aún se está grabando' });
+      const faltan = REV.pendientes(s, conectados(roomName));
+      const r = faltan.length || (s.stopAt && now() < s.stopAt + 3000) ? { estado: 'esperando', faltan } : await revision(s);
+      return json(res, 200, { ...r, sesion: s.id, prueba: !!s.prueba, segundos: s.stopAt ? Math.round((s.stopAt - s.startAt) / 1000) : null, despues: despues.estado(s) });
+    }
+
     if (action === 'status' && req.method === 'POST') {
       const msg = await readJson(req);
       broadcast(room, 'status', { from: msg.from, status: msg.status }, msg.from);
@@ -339,6 +436,7 @@ async function handle(req, res) {
       const msg = await readJson(req);
       if (msg.action === 'start') {
         if (room.session?.recording) return json(res, 409, { error: 'Ya se está grabando' });
+        const prueba = msg.prueba === true;
         const t = now();
         const id = sessionIdFromDate(new Date(t));
         const dir = sessionDir(roomName, id);
@@ -348,32 +446,20 @@ async function handle(req, res) {
         const s = {
           room: roomName, id, dir, createdAt: new Date(t).toISOString(), startAt, beepAt: startAt + 1000,
           participants: Object.fromEntries(peerList(room).map((p) => [p.id, { name: p.name, device: p.device }])),
-          tracks: {},
+          tracks: {}, ...(prueba ? { prueba: true } : {}),
         };
         sessions.set(`${roomName}/${id}`, s);
         saveSession(s);
-        room.session = { id, startAt, beepAt: s.beepAt, recording: true };
-        slog('grabacion-inicio', { sala: roomName, sesion: id, personas: peerList(room).map((p) => p.name).join(',') });
+        room.session = { id, startAt, beepAt: s.beepAt, recording: true, ...(prueba ? { prueba: true } : {}) };
+        slog('grabacion-inicio', { sala: roomName, sesion: id, prueba: prueba || undefined, personas: peerList(room).map((p) => p.name).join(',') });
         broadcast(room, 'record-start', room.session);
+        // La orden de parar lleva 2,5 s de margen: así dura lo previsto.
+        if (prueba) setTimeout(() => { if (room.session?.id === id) pararGrabacion(roomName, room, 'prueba'); }, startAt + PRUEBA_MS - 2500 - t).unref();
         return json(res, 200, room.session);
       }
       if (msg.action === 'stop') {
-        if (!room.session?.recording) return json(res, 409, { error: 'No se está grabando' });
-        // Pitido final 1,5 s después de la orden (margen para que llegue por internet) y parada 1 s más tarde.
-        const t = now();
-        const endBeepAt = t + 1500;
-        const stopAt = t + 2500;
-        room.session = { ...room.session, recording: false, stopAt, endBeepAt, corteAbierto: null };
-        const s = sessions.get(`${roomName}/${room.session.id}`);
-        if (s) {
-          s.stopAt = stopAt; s.endBeepAt = endBeepAt;
-          // Un tramo «✂ cortar» que nadie cerró termina con la grabación.
-          for (const m of s.marcas || []) if (m.tipo === 'corte' && m.fin == null) { m.fin = stopAt; m.cerradoAlParar = true; }
-          saveSession(s);
-        }
-        slog('grabacion-fin', { sala: roomName, sesion: room.session.id, pedida_por: msg.from });
-        broadcast(room, 'record-stop', room.session);
-        return json(res, 200, room.session);
+        const parada = pararGrabacion(roomName, room, msg.from);
+        return parada ? json(res, 200, parada) : json(res, 409, { error: 'No se está grabando' });
       }
       return json(res, 400, { error: 'Acción desconocida' });
     }
@@ -398,6 +484,19 @@ async function handle(req, res) {
       if (msg.tipo === 'bueno') {
         marca = { tipo: 'bueno', hora, ...quien };
         s.marcas.push(marca);
+      } else if (msg.tipo === 'texto') {
+        // Dos palabras para una ★ ya puesta (se reconoce por su hora).
+        marca = s.marcas.find((m) => m.tipo === 'bueno' && m.hora === msg.hora);
+        if (!marca) return json(res, 404, { error: 'No encuentro esa marca' });
+        marca.texto = String(msg.texto || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      } else if (msg.tipo === 'tema') {
+        // Empieza un tema del guion: el editor lo propone como capítulo.
+        const texto = String(msg.texto || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        if (!texto) return json(res, 400, { error: 'Falta el tema' });
+        if (temasDe(s).includes(texto)) return json(res, 200, { ok: true, session: sesion });   // los dos a la vez
+        marca = { tipo: 'tema', hora, texto, ...quien };
+        s.marcas.push(marca);
+        room.session = { ...sesion, temas: temasDe(s) };
       } else if (msg.tipo === 'corte') {
         const abierta = s.marcas.find((m) => m.tipo === 'corte' && m.fin == null);
         // Se pide abrir o cerrar (no «cambiar»): si los dos pulsan a la vez, no se abre y se cierra en el acto.
@@ -622,6 +721,9 @@ async function handle(req, res) {
     };
     try { saveSession(s); } catch (err) { s.tracks[m.track] = previa; throw err; }
     t.closed = true;
+    // Si ya se había copiado, hay algo nuevo que copiar.
+    const enMarcha = rooms.get(s.room)?.session;
+    if (!(enMarcha?.recording && enMarcha.id === s.id)) despues.anotar(s);
     return json(res, 200, { ok: true, track: s.tracks[m.track] });
   }
 
@@ -637,7 +739,7 @@ async function handle(req, res) {
           if (!s) continue;
           const files = fs.readdirSync(s.dir).filter((f) => !f.startsWith('.'))
             .map((f) => ({ name: f, bytes: fs.statSync(path.join(s.dir, f)).size, url: `/grabaciones/${encodeURIComponent(room)}/${encodeURIComponent(id)}/${encodeURIComponent(f)}` }));
-          list.push({ room, id, createdAt: s.createdAt, startAt: s.startAt, beepAt: s.beepAt, participants: s.participants, tracks: s.tracks, files });
+          list.push({ room, id, prueba: !!s.prueba, createdAt: s.createdAt, startAt: s.startAt, beepAt: s.beepAt, participants: s.participants, tracks: s.tracks, files });
         }
       }
     }
@@ -958,6 +1060,19 @@ async function main() {
     });
     httpServer.listen(HTTP_PORT, '127.0.0.1', r);
   });
+  limpiarPruebas();
+  // Lo de la última semana que quedara sin copiar (se cerró el estudio antes de acabar) se copia ahora.
+  if (COPIA_DIR) {
+    for (const sala of fs.readdirSync(REC_DIR)) {
+      for (const s of sesionesDeSala(sala)) {
+        const hace = Date.now() - (s.stopAt || Date.parse(s.createdAt));
+        // Sin parada apuntada puede seguir en marcha (el servidor se reinició grabando): getRoom la recupera.
+        if (hace < 7 * 24 * 3600e3 && (s.stopAt || !getRoom(sala).session)) despues.anotar(s);
+      }
+    }
+  }
+  setInterval(() => { Promise.resolve(despues.turno()).catch((err) => slog('despues-error', { mensaje: err.message })); }, 5000);
+  process.on('exit', () => despues.parar());
   slog('arranque', { pid: process.pid, node: process.version, turn: hasTurn(), grabaciones: REC_DIR, logs: registro.carpeta() });
   // Un error que se escapa también queda anotado (y se muestra), para no perder la pista de por qué cayó el servidor.
   process.on('uncaughtException', (err) => { slog('error-no-capturado', { mensaje: err?.message, pila: String(err?.stack || '').split('\n')[1]?.trim() }); console.error(err); });
@@ -966,6 +1081,7 @@ async function main() {
   console.log(`   Registro de lo que ocurre: ${registro.carpeta()}\n`);
   console.log(`   En este PC:          http://localhost:${HTTP_PORT}`);
   console.log(`   TURN: ${hasTurn() ? 'configurado ✓' : 'no configurado (opcional, ver .env.ejemplo)'}`);
+  console.log(`   Copia de seguridad:  ${COPIA_DIR || 'sin configurar («Elegir copia de seguridad (Windows).bat»)'}`);
   const wantsTailscale = process.argv.includes('--tailscale') || String(process.env.PUBLICO || '').toLowerCase() === 'tailscale';
   const ownTunnel = !!process.env.PUBLIC_URL && !wantsTailscale;   // túnel propio hacia PUBLIC_PORT
   // Servidor solo para los túneles: escucha únicamente en este PC y exige la clave de acceso.
@@ -1000,4 +1116,4 @@ function openBrowser(url) {
 
 if (require.main === module) main();
 
-module.exports = { onRequest, onPublicRequest, attachSignaling, iceServers, hasTurn, ACCESS_KEY, PUBLIC_PORT };
+module.exports = { despues, limpiarPruebas, onRequest, onPublicRequest, attachSignaling, iceServers, hasTurn, ACCESS_KEY, PUBLIC_PORT };

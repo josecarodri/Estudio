@@ -178,6 +178,30 @@ la casilla del enlace dice «Preparando el enlace por internet…» y se rellena
   (Realtek…), uno externo. El nombre del micro y de la cámara queda en el registro (`sala`, `mic_etiqueta` en cada latido) y
   en `session.json` (`participants.<id>.micro` / `.camara`).
 
+## Antes de grabar: la prueba de 10 segundos
+
+**Probar 10 s** graba a los dos con todo lo de una grabación de verdad (claqueta, archivos, subida), se para sola y
+dice si cada uno tiene imagen, voz y pitido. Se puede ver ahí mismo: cada uno lo suyo y, en el PC, también lo del
+otro. No cuenta como episodio: el editor la ignora y se borra al arrancar el estudio pasado un día.
+
+## Al parar: cómo quedó
+
+Cuando todo está subido, los dos ven el resultado, leído de los archivos del PC (`lib/revision.js`): cuánto dura cada
+uno, si hay voz, si falta un rato (y desde qué minuto) o si el micro estuvo mudo. Con **✓ Todo bien** ya se puede
+cerrar la página. Después, el PC sigue solo (`lib/despues.js`), siempre que el estudio siga abierto:
+
+- **Copia de seguridad** en la carpeta de `COPIA_DIR`, mejor en otro disco: doble clic en
+  **«Elegir copia de seguridad (Windows).bat»**. Sin elegirla no se copia nada. La copia no se borra nunca sola, tampoco
+  con `limpiar --estudio`: hay que vaciarla a mano.
+- **Preparar el episodio** para editar (`edicion: preparar`), cuando salen de la sala o a los 10 min de parar. Junta las
+  partes de la misma tanda, se interrumpe si se vuelve a grabar y se repite luego. No lo hace si queda alguna pista
+  incompleta. Se quita con `PREPARAR_SOLO=0`. Lo que hace queda en `logs/preparar-*.log`.
+
+## Guion compartido
+
+Los temas y las notas los ven y editan los dos, y se guardan en `grabaciones/<sala>/guion.json`. Grabando, **Empezar**
+marca cuándo se pasa a cada tema: salen como capítulos de YouTube si no se eligen otros al editar.
+
 ## Marcas mientras se graba
 
 Mientras se graba aparecen dos botones junto a **■ Detener** (en el PC, también con teclas):
@@ -185,7 +209,8 @@ Mientras se graba aparecen dos botones junto a **■ Detener** (en el PC, tambi�
 - **✂ Cortar** (tecla **C**): abre un tramo para cortar —llora la niña, se va la conexión, alguien se equivoca— y la
   siguiente pulsación, de cualquiera de los dos, lo cierra. Los dos ven que hay un tramo abierto y cuánto lleva. Si
   nadie lo cierra, se cierra al parar.
-- **★ Bueno** (tecla **B**): marca un buen momento, lo que se acaba de decir.
+- **★ Bueno** (tecla **B**): marca un buen momento, lo que se acaba de decir. Debajo se puede escribir qué fue (**Enter**
+  para ir a la casilla); si no, se va sola.
 
 Se guardan en `session.json` (`marcas`) con la hora del servidor. El editor (`edicion/`) convierte los ✂ en
 propuestas de corte y los ★ en una lista de momentos buenos, y los pone como guías en el proyecto de Kdenlive.
@@ -311,6 +336,9 @@ y lo pendiente: [`edicion/ESTADO.md`](edicion/ESTADO.md); cómo se llegó a cada
 server.js                Servidor: web, sala por WebSocket, reloj común, recepción de grabaciones, TURN, túnel
 lib/core.js              Utilidades (WAV, nombres, orden de trozos)
 lib/env.js               Lectura de .env
+lib/revision.js          Comprobación de los archivos al parar
+lib/despues.js           Copia de seguridad y preparación del episodio al acabar
+lib/guion.js             Guion compartido de la sala
 public/index.html        Estudio (preparación + llamada + grabación)
 public/grabaciones.html  Lista de sesiones y descargas
 public/js/app.js         WebRTC, grabadores, claqueta, interfaz
@@ -323,4 +351,4 @@ edicion/                 Editor del podcast: montaje en Kdenlive, render y acaba
 ```
 
 Variables (en `.env` o en el entorno): `PORT` (8080), `GRABACIONES_DIR`, `PUBLIC_URL`, `PUBLICO` (`cloudflare`/`tailscale`), `CLAVE_ACCESO`, `PUBLIC_PORT` (8090),
-`CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN`, `TURN_URL`, `TURN_USER`, `TURN_PASS`.
+`CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN`, `TURN_URL`, `TURN_USER`, `TURN_PASS`, `COPIA_DIR`, `PREPARAR_SOLO` (1).

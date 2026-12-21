@@ -184,6 +184,10 @@
             // En memoria (sin IndexedDB) lo subido se suelta, salvo el primer trozo: lleva la cabecera del vídeo,
             // y sin ella una copia de lo que aún no se ha subido no se podría abrir.
             if (seq !== 0) this.memory.delete(seq);
+          } else if (this.count === 0) {
+            // No llegó a grabarse nada: no hay qué cerrar (el servidor no admite una pista vacía y se reintentaría siempre).
+            this.vacia = true;
+            this.finished = true;
           } else {
             const r = await fetch('/api/tracks/finish', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -213,6 +217,21 @@
           delay = Math.min(delay * 2, 15000);
         }
       }
+    }
+
+    /**
+     * Una pista recuperada del dispositivo: cuenta los trozos que hay de verdad. La ficha puede ir por detrás si la
+     * página murió justo entonces, y con la cuenta corta el servidor no la daría por buena.
+     */
+    async ponerAlDia() {
+      const db = await openDb();
+      if (!db) return;
+      const rango = () => IDBKeyRange.bound(`${this.key}#`, `${this.key}#\uffff`);
+      const claves = await tx(db, 'chunks', 'readonly', (s) => s.getAllKeys(rango()));
+      const blobs = await tx(db, 'chunks', 'readonly', (s) => s.getAll(rango()));
+      claves.forEach((k, i) => this.sizes.set(Number(k.split('#').pop()), blobs[i].size));
+      if (claves.length) this.count = Math.max(this.count, Number(claves[claves.length - 1].split('#').pop()) + 1);
+      if (claves.length === this.count) this.bytesTotal = blobs.reduce((a, b) => a + b.size, 0);
     }
 
     /** Marca el final de la pista; se envía al servidor cuando se hayan subido todos los trozos. */

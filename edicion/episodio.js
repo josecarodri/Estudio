@@ -53,6 +53,9 @@ const CONFIG_POR_DEFECTO = {
   // Cámara congelada, en negro o sin imagen: esos tramos se cubren con la otra cámara. `congelada` y
   // `negro`: segundos que tiene que durar para contar; `tolerancia`: diferencia entre imágenes que aún es «quieta».
   camaras: { activo: true, congelada: 4, negro: 2, tolerancia: 0.0003 },
+  // Shorts: a qué altura del ancho queda cada uno en su cámara (0 = borde izquierdo, 0.5 = centro, 1 = derecho), para
+  // recortar el vertical ahí: { "jc": 0.42 }. Sin ponerlo se calcula por el movimiento de la imagen.
+  encuadre: {},
   // YouTube: el texto fijo del final de la descripción (enlaces a las plataformas, redes…) y las etiquetas.
   youtube: { pie: '', etiquetas: [] },
   // Tramos a quitar siempre, en segundos del reloj de la llamada: [["2:02", "2:34"]].
@@ -250,6 +253,7 @@ function descubrirSesionesEstudio(carpeta, horas) {
       if (!e.isDirectory() || !fs.existsSync(meta)) continue;
       let s;
       try { s = JSON.parse(fs.readFileSync(meta, 'utf8')); } catch { continue; }
+      if (s.prueba) continue;   // la prueba de 10 s de antes de grabar
       const creada = Date.parse(s.createdAt) || fs.statSync(meta).mtimeMs;
       if (creada < limite) continue;
       const archivos = Object.values(s.tracks || {})

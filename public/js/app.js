@@ -34,6 +34,8 @@
     nivelMicro: [],      // nivel del micro cada 100 ms de los últimos 20 s (para el aviso de micro bajo)
     micEstado: null,
     micVozDb: null,
+    eco: false,           // la voz del otro se cuela en este micro (sin auriculares)
+    guion: { version: 0, temas: [], notas: '' },
     wakeLock: null,
     remoteAusente: false, // la otra persona perdió la conexión con la sala y se espera a que vuelva
     sinConectarDesde: 0,  // desde cuándo la llamada no está conectada (para rehacerla si se atasca)
@@ -275,7 +277,7 @@
     analyser.fftSize = 1024;
     recBus.connect(analyser);
     state.ctx = ctx;
-    state.audio = { recBus, mixBus, recDest, mixDest, analyser, mic: null, remote: null };
+    state.audio = { recBus, mixBus, recDest, mixDest, analyser, mic: null, remote: null, analyserOtro: null };
     rewireMic();
     meterLoop();
   }
@@ -287,16 +289,21 @@
     a.mic.connect(a.recBus);
     // Otro micro: su nivel se mide de cero.
     state.nivelMicro = [];
-    if (state.micEstado) ponerMicEstado(null, null);
+    state.eco = false; state.ecoSeguidos = 0;
+    if (state.micEstado) ponerMicEstado(null, null); else renderMicAviso();
   }
 
   function connectRemoteAudio(stream) {
     const a = state.audio;
     if (!a) return;
-    if (a.remote) { a.remote.disconnect(); a.remote = null; }
+    if (a.remote) { a.remote.disconnect(); a.remote = null; a.analyserOtro = null; }
     if (stream && stream.getAudioTracks().length) {
       a.remote = state.ctx.createMediaStreamSource(stream);
       a.remote.connect(a.mixBus);
+      // Su nivel, para saber si se cuela en este micro.
+      a.analyserOtro = state.ctx.createAnalyser();
+      a.analyserOtro.fftSize = 1024;
+      a.remote.connect(a.analyserOtro);
     }
   }
 
@@ -304,7 +311,8 @@
     const buf = new Float32Array(state.audio.analyser.fftSize);
     const bar = $('#meter');
     // Además del medidor, el nivel de cada 100 ms (últimos 20 s): con él se avisa si el micro llega bajo o satura.
-    let acum = { sq: 0, n: 0, pico: 0, desde: performance.now() };
+    let acum = { sq: 0, n: 0, pico: 0, otro: 0, desde: performance.now() };
+    const bufOtro = new Float32Array(buf.length);
     let revisado = 0;
     const tick = () => {
       state.audio.analyser.getFloatTimeDomainData(buf);
@@ -322,11 +330,15 @@
       acum.sq += sq;
       acum.n += buf.length;
       acum.pico = Math.max(acum.pico, peak);
+      if (state.audio.analyserOtro) {
+        state.audio.analyserOtro.getFloatTimeDomainData(bufOtro);
+        for (let i = 0; i < bufOtro.length; i++) acum.otro += bufOtro[i] * bufOtro[i];
+      }
       const ahora = performance.now();
       if (ahora - acum.desde >= 100) {
-        state.nivelMicro.push({ rms: 10 * Math.log10(acum.sq / acum.n || 1e-12), pico: 20 * Math.log10(acum.pico || 1e-6) });
+        state.nivelMicro.push({ rms: 10 * Math.log10(acum.sq / acum.n || 1e-12), pico: 20 * Math.log10(acum.pico || 1e-6), otro: 10 * Math.log10(acum.otro / acum.n || 1e-12) });
         if (state.nivelMicro.length > 200) state.nivelMicro.shift();
-        acum = { sq: 0, n: 0, pico: 0, desde: ahora };
+        acum = { sq: 0, n: 0, pico: 0, otro: 0, desde: ahora };
       }
       if (ahora - revisado >= 1000) { revisado = ahora; revisarMicro(); }
       requestAnimationFrame(tick);
@@ -338,6 +350,7 @@
   function revisarMicro() {
     const pista = state.localStream?.getAudioTracks()[0];
     if (pista && !pista.enabled) return; // silenciado: no se mide
+    revisarEco();
     const { estado, vozDb } = Llamada.nivelDelMicro(state.nivelMicro);
     if (estado === null || estado === state.micEstado) return;
     ponerMicEstado(estado, vozDb);
@@ -346,9 +359,24 @@
     state.micEstado = estado;
     state.micVozDb = vozDb;
     if (estado) Registro.anotar('micro', { estado, voz_db: vozDb });
+    renderMicAviso();
+    sendStatusSoon();
+  }
+  function renderMicAviso() {
     const aviso = $('#micAviso');
-    aviso.textContent = Llamada.avisoDeMicro(estado);
+    aviso.textContent = [Llamada.avisoDeMicro(state.micEstado), Llamada.avisoDeEco(state.eco)].filter(Boolean).join(' · ');
     aviso.hidden = !aviso.textContent;
+  }
+  /** Tres segundos seguidos viéndolo para avisar, y 20 s sin verlo para quitar el aviso. */
+  function revisarEco() {
+    const hay = Llamada.fugaDeAudio(state.nivelMicro);
+    if (hay) state.ecoVisto = localNow();
+    state.ecoSeguidos = hay ? (state.ecoSeguidos || 0) + 1 : 0;
+    const eco = state.eco ? localNow() - state.ecoVisto < 20000 : state.ecoSeguidos >= 3;
+    if (eco === state.eco) return;
+    state.eco = eco;
+    Registro.anotar('eco-en-micro', { hay: eco });
+    renderMicAviso();
     sendStatusSoon();
   }
 
@@ -424,6 +452,7 @@
       auriculares: $('#headphones').checked ? 'si' : 'no',
     });
     connectEvents();
+    cargarGuion();
     // Red de seguridad por si se pierde una orden de grabar o de parar (un corte justo entonces), y el
     // estado propio repetido de vez en cuando por si la otra página se perdió el último.
     setInterval(vigilarGrabacion, 5000);
@@ -476,6 +505,8 @@
 
   /** Lleva a cabo lo que decidió Llamada.alRecibirGrabacion. */
   function aplicarGrabacion(accion, sesion) {
+    // A una prueba de 10 s ya empezada no hace falta sumarse.
+    if (sesion?.prueba && (accion === 'unirse' || accion === 'retomar')) return;
     if (accion === 'retomar' || accion === 'unirse') {
       if (accion === 'retomar') state.recuperando = false;   // una sola vez: las bienvenidas siguientes no arrancan otra
       // Si la hora de empezar aún no ha llegado, se empieza como siempre (con pitido); si ya pasó, como tramo tardío.
@@ -612,6 +643,7 @@
         const aviso = Llamada.avisoDeMarca(d.marca, { propia: false });
         if (aviso) toast(aviso.texto, aviso.tipo);
       },
+      guion: (d) => { if (d.de !== state.me.id) ponerGuion(d.guion); },
       'room-full': (d) => { state.roomFull = true; setConn('Sala llena'); toast(d.error, 'error'); },
     };
     ws.onopen = () => { opened = true; setConn('Conectado a la sala'); Registro.anotar('ws-abierto', { intento: attempt }); };
@@ -630,6 +662,7 @@
   }
 
   function onWelcome(d) {
+    if (d.volvio) cargarGuion();   // por si cambió mientras no había conexión
     setConn('Conectado a la sala');
     sendStatusSoon();   // la otra persona ve enseguida si esta página graba o no
     if (d.inviteCopied) toast('Enlace de invitación copiado: pégalo en WhatsApp o en un correo para la otra persona.');
@@ -890,9 +923,9 @@
     return list.find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
   }
 
-  async function requestRecord(action) {
+  async function requestRecord(action, extra = {}) {
     const r = await fetch(`/api/rooms/${encodeURIComponent(state.room)}/record`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, from: state.me.id }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, from: state.me.id, ...extra }),
     });
     const j = await r.json();
     if (!r.ok) throw Object.assign(new Error(j.error || 'Error'), { status: r.status });
@@ -924,13 +957,14 @@
       // Con qué se grabó, para saberlo al editar (session.json).
       micro: state.localStream.getAudioTracks()[0]?.label || '', camara: state.localStream.getVideoTracks()[0]?.label || '',
       ...(retomada ? { retomada: true } : tarde ? { tarde: true } : {}),
+      ...(session.prueba ? { prueba: true } : {}),
     };
     const rec = { session, startLocal, recorders: [], worklet: null, canvasTimer: null, stopping: false, tarde };
     state.rec = rec;
     // Marca de recuperación: si esta página muere grabando, la siguiente podrá ofrecer retomar.
     const marca = () => marcarRecuperacion({ grabando: true, sala: state.room, nombre: state.me.name, sesion: session.id });
-    marca();
-    rec.marcaTimer = setInterval(marca, 5000);
+    if (!session.prueba) { marca(); rec.marcaTimer = setInterval(marca, 5000); }
+    ocultarRevision();
     Registro.anotar('grabacion-inicio', { sesion: session.id, resolucion: `${vs.width}x${vs.height}`, fps: vs.frameRate, tarde, retomada });
     requestWakeLock();
     setRecordingUi('armed');
@@ -1120,12 +1154,16 @@
     }
     setRecordingUi('stopping');
     setTimeout(() => {
-      for (const r of rec.recorders) if (r.recorder.state !== 'inactive') { r.endedAtServer = serverNow(); r.recorder.stop(); }
+      for (const r of rec.recorders) {
+        if (r.recorder.state !== 'inactive') { r.endedAtServer = serverNow(); r.recorder.stop(); }
+        else if (!r.uploader.finishInfo) r.uploader.finish(finishInfo(r.startedAtServer, null, null, null));   // no llegó a arrancar, o murió
+      }
       clearInterval(rec.canvasTimer);
       state.rec = null;
       releaseWakeLock();
       setRecordingUi('idle');
-      toast('Grabación terminada. Subiendo archivos…');
+      toast(rec.session.prueba ? 'Prueba terminada. Comprobando los archivos…' : 'Grabación terminada. Subiendo archivos…');
+      seguirRevision(rec.session.id);
       // Con el audio detenido (en el iPad: una llamada, Siri…) el aviso de parada del WAV no llega nunca y la
       // pista se quedaba sin cerrar. Se le da un momento y se cierra con lo que haya.
       setTimeout(() => {
@@ -1169,6 +1207,8 @@
     btn.classList.remove('confirm');
     btn.textContent = { idle: '● Grabar', armed: 'Preparando…', stopping: 'Terminando…' }[mode] || '■ Detener';
     btn.disabled = mode === 'armed' || mode === 'stopping';
+    $('#btnPrueba').disabled = mode !== 'idle';
+    if (mode !== 'recording') { $('#marcaTexto').hidden = true; renderGuion(); }
     $('#recBadge').hidden = mode !== 'recording' && mode !== 'stopping';
     document.body.classList.toggle('recording', mode === 'recording');
     sendStatus();
@@ -1211,7 +1251,8 @@
     const problema = problemaDeGrabacion();
     if (rec.problema !== problema) {
       rec.problema = problema;
-      $('#recBadge').textContent = problema ? (problema === 'comprobando' || rec.stopping ? problema : '⚠ ' + problema) : '● REC';
+      $('#recBadge').textContent = problema ? (problema === 'comprobando' || rec.stopping ? problema : '⚠ ' + problema) : rec.session.prueba ? '● PRUEBA' : '● REC';
+      if (problema && problema !== 'comprobando' && !rec.stopping) toast(`⚠ La grabación tiene un problema: ${problema}.`, 'error', 10000);
       Registro.anotar('salud-grabacion', { problema: problema || 'ok' });
       sendStatusSoon();
     }
@@ -1239,6 +1280,7 @@
       const aviso = Llamada.avisoDeMarca(j.marca, { propia: true });
       if (aviso) toast(aviso.texto, aviso.tipo);
       Registro.anotar('marca', { tipo, accion: cuerpo.accion || '' });
+      if (tipo === 'bueno' && j.marca) pedirTexto(j.marca.hora);
     } catch (err) {
       toast(`No se pudo marcar: ${err.message}`, 'error');
     }
@@ -1247,6 +1289,175 @@
   function aplicarMarcas(sesion) {
     state.corteAbierto = (sesion && sesion.recording !== false && sesion.corteAbierto) || null;
     renderMarcas();
+    const hechos = (sesion && sesion.recording !== false && sesion.temas) || [];
+    if (hechos.join('\n') !== (state.temasHechos || []).join('\n')) { state.temasHechos = hechos; renderGuion(); }
+  }
+
+  async function mandarMarca(cuerpo) {
+    const r = await fetch(`/api/rooms/${encodeURIComponent(state.room)}/marca`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from: state.me.id, ...cuerpo }),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'Error');
+    return j;
+  }
+
+  /** Tras una ★, una casilla para decir en dos palabras qué fue. Se va sola a los 20 s si no se usa. */
+  function pedirTexto(hora) {
+    const campo = $('#marcaTextoCampo');
+    // Si aún se está escribiendo lo de la ★ anterior, se guarda antes de pasar a esta.
+    if (!$('#marcaTexto').hidden && campo.value.trim()) guardarTexto();
+    state.marcaHora = hora;
+    campo.value = '';
+    $('#marcaTexto').hidden = false;
+    clearTimeout(pedirTexto.t);
+    pedirTexto.t = setTimeout(() => { if (document.activeElement !== campo && !campo.value) $('#marcaTexto').hidden = true; }, 20000);
+  }
+  async function guardarTexto() {
+    const texto = $('#marcaTextoCampo').value.trim();
+    const hora = state.marcaHora;
+    $('#marcaTexto').hidden = true;
+    $('#marcaTextoCampo').blur();
+    if (!texto) return;
+    try { await mandarMarca({ tipo: 'texto', hora, texto }); toast(`★ ${texto}`); } catch (err) { toast(`No se guardó el texto de la ★: ${err.message}`, 'error'); }
+  }
+
+  // ------------------------------------------------------------------ guion compartido
+  async function cargarGuion() {
+    try { ponerGuion(await fetch(`/api/rooms/${encodeURIComponent(state.room)}/guion`, { cache: 'no-store' }).then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })); } catch { /* se queda el que había */ }
+  }
+  function ponerGuion(g) {
+    state.guion = g;
+    renderGuion();
+    if (!$('#guionEditar').hidden) toast('La otra persona cambió el guion mientras lo editabas.', 'warn');
+  }
+  function renderGuion() {
+    const { temas, notas } = state.guion;
+    const graba = !!state.rec && !state.rec.stopping && !state.rec.session.prueba;
+    const hechos = state.temasHechos || [];
+    $('#guionAyuda').textContent = !temas.length && !notas ? 'Los temas del episodio, a la vista de los dos. Al grabar, marca cada uno cuando lo empiecen: salen como capítulos de YouTube.'
+      : graba && temas.length ? 'Pulsa «Empezar» cuando pasen a cada tema.' : '';
+    const lista = $('#guionTemas');
+    lista.innerHTML = '';
+    for (const t of temas) {
+      const li = document.createElement('li');
+      li.textContent = t;
+      const hecho = hechos.includes(t);
+      li.className = hecho ? (hechos[hechos.length - 1] === t ? 'ahora' : 'hecho') : '';
+      if (graba && !hecho) {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'secondary'; b.textContent = 'Empezar';
+        b.onclick = async () => {
+          b.disabled = true;
+          try { aplicarMarcas((await mandarMarca({ tipo: 'tema', texto: t, hora: serverNow() })).session); } catch (err) { b.disabled = false; toast(`No se pudo marcar el tema: ${err.message}`, 'error'); }
+        };
+        li.appendChild(b);
+      } else if (hecho) li.append(' ✓');
+      lista.appendChild(li);
+    }
+    $('#guionNotas').textContent = notas;
+  }
+  function editarGuion(abrir) {
+    $('#guionEditar').hidden = !abrir;
+    $('#guionVer').hidden = abrir;
+    $('#btnGuion').hidden = abrir;
+    if (abrir) { $('#guionTemasCampo').value = state.guion.temas.join('\n'); $('#guionNotasCampo').value = state.guion.notas; }
+  }
+  async function guardarGuion() {
+    const cuerpo = { from: state.me.id, version: state.guion.version, temas: $('#guionTemasCampo').value.split('\n'), notas: $('#guionNotasCampo').value };
+    try {
+      const r = await fetch(`/api/rooms/${encodeURIComponent(state.room)}/guion`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cuerpo) });
+      const j = await r.json();
+      if (r.status === 409) {
+        // Lo escrito sigue en la casilla: al guardar otra vez ya va sobre la versión de ahora.
+        state.guion = j.guion;
+        renderGuion();
+        toast('La otra persona cambió el guion antes. Tu texto sigue aquí: si vuelves a guardar, reemplaza el suyo.', 'warn', 10000);
+        return;
+      }
+      if (!r.ok) throw new Error(j.error || 'Error');
+      state.guion = j;
+      editarGuion(false);
+      renderGuion();
+    } catch (err) { toast(`No se guardó el guion: ${err.message}`, 'error'); }
+  }
+
+  // ------------------------------------------------------------------ cómo quedó (al parar)
+  function ocultarRevision() { state.revisando = null; $('#revision').hidden = true; $('#revisionPersonas').innerHTML = ''; }
+
+  /** Pregunta cómo quedó la grabación hasta que está todo subido y revisado (y copiado, si hay copia). */
+  async function seguirRevision(sesion) {
+    ocultarRevision();
+    state.revisando = sesion;
+    let pintado = '';
+    while (state.revisando === sesion) {
+      try {
+        const r = await fetch(`/api/rooms/${encodeURIComponent(state.room)}/revision?session=${encodeURIComponent(sesion)}`, { cache: 'no-store' });
+        if (r.status === 404) return;
+        if (r.ok && state.revisando === sesion) {
+          const j = await r.json();
+          const { despues, ...fijo } = j;
+          // Solo se repinta si cambia: si no, se cortaría el vídeo que se esté escuchando.
+          if (JSON.stringify(fijo) !== pintado) { pintado = JSON.stringify(fijo); renderRevision(j); }
+          $('#revisionDespues').textContent = j.prueba ? '' : Llamada.textoDeDespues(despues);
+          const acabado = j.estado !== 'esperando' && (j.prueba || (!['pendiente', 'copiando'].includes(despues.copia) && !['pendiente', 'preparando'].includes(despues.preparar)));
+          if (acabado) return;
+          await sleep(j.estado === 'esperando' ? 2000 : 10000);
+          continue;
+        }
+      } catch { /* sin conexión: se vuelve a preguntar */ }
+      await sleep(4000);
+    }
+  }
+
+  function renderRevision(r) {
+    const { titulo, detalle } = Llamada.textoDeRevision(r);
+    const caja = $('#revision');
+    caja.hidden = false;
+    caja.className = `card revision ${r.estado}`;
+    $('#revisionTitulo').textContent = titulo;
+    $('#revisionDetalle').textContent = detalle;
+    const box = $('#revisionPersonas');
+    box.innerHTML = '';
+    if (r.estado !== 'esperando') Registro.anotar('revision-vista', { sesion: r.sesion, estado: r.estado });
+    for (const p of r.personas || []) {
+      const cab = document.createElement('div');
+      const nombre = document.createElement('strong');
+      nombre.textContent = p.nombre;
+      const pistas = p.pistas.map((t) => `${{ camara: 'cámara', audio: 'audio', llamada: 'llamada' }[t.tipo] || t.tipo} ${t.segundos === null ? '' : fmtTime(t.segundos * 1000)} (${fmtBytes(t.bytes)})`).join(' · ');
+      cab.append(nombre, ` — ${pistas || 'sin archivos'}`);
+      box.appendChild(cab);
+      if (p.problemas.length) {
+        const ul = document.createElement('ul');
+        for (const x of p.problemas) { const li = document.createElement('li'); li.className = x.nivel; li.textContent = x.texto; ul.appendChild(li); }
+        box.appendChild(ul);
+      }
+      if (r.prueba) for (const t of p.pistas.filter((x) => x.tipo === 'camara' && x.bytes)) ponerReproductor(box, p, t, r.sesion);
+    }
+  }
+
+  /** La prueba se puede ver aquí mismo: la propia, de la copia de este dispositivo; la del otro, solo en el PC. */
+  function ponerReproductor(box, persona, pista, sesion) {
+    const mia = pista.participante === state.me.id;
+    if (!mia && !enEstePc()) return;
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'secondary'; b.textContent = mia ? '▶ Verme y escucharme' : `▶ Ver y escuchar a ${persona.nombre}`;
+    b.onclick = async () => {
+      b.disabled = true;
+      let src = `/grabaciones/${encodeURIComponent(state.room)}/${encodeURIComponent(sesion)}/${encodeURIComponent(pista.archivo)}`;
+      if (mia) {
+        const u = state.uploaders.find((x) => x.info.session === sesion && x.info.kind === 'camara');
+        const c = u && await u.copia().catch(() => null);
+        if (c?.blob) src = URL.createObjectURL(c.blob);
+        else if (!enEstePc()) { toast('La copia de este dispositivo ya no está.', 'warn'); return; }
+      }
+      const v = document.createElement('video');
+      v.controls = true; v.playsInline = true; v.src = src;
+      v.onerror = () => toast('Este navegador no puede reproducir ese archivo aquí. El resultado de arriba sigue valiendo.', 'warn');
+      b.replaceWith(v);
+      v.play().catch(() => {});
+    };
+    box.appendChild(b);
   }
 
   function renderMarcas() {
@@ -1305,7 +1516,7 @@
       const pct = u.bytesTotal ? Math.round((u.bytesAcked / u.bytesTotal) * 100) : 0;
       const row = document.createElement('div');
       row.className = 'upload';
-      const status = u.finished ? '✓ Guardado en el servidor' : u.error ? `⚠ ${u.error} (reintentando)` : state.rec ? 'Grabando y subiendo…' : 'Subiendo…';
+      const status = u.vacia ? '⚠ No se grabó nada en esta pista' : u.finished ? '✓ Guardado en el servidor' : u.error ? `⚠ ${u.error} (reintentando)` : state.rec ? 'Grabando y subiendo…' : 'Subiendo…';
       row.innerHTML = `
         <div class="upload-head"><strong>${u.label}</strong><span>${fmtBytes(u.bytesTotal)}</span></div>
         <div class="bar"><div style="width:${u.finished ? 100 : pct}%"></div></div>
@@ -1345,7 +1556,7 @@
     const problema = problemaDeGrabacion();
     fetch(`/api/rooms/${encodeURIComponent(state.room)}/status`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: state.me.id, status: { recording: !problema, problema: state.rec ? problema : null, sesion: state.rec?.session.id, uploads: uploadSummary(state.uploaders), mic: state.micEstado } }),
+      body: JSON.stringify({ from: state.me.id, status: { recording: !problema, problema: state.rec ? problema : null, sesion: state.rec?.session.id, uploads: uploadSummary(state.uploaders), mic: state.micEstado, eco: state.eco } }),
     }).catch(() => {});
   }
 
@@ -1355,7 +1566,7 @@
     // Si la otra persona graba o no, bien visible sobre su imagen: si se perdió la orden de grabar, se ve en
     // segundos (y su página se corrige sola), no al acabar el episodio.
     const indicador = Llamada.estadoDelOtro({
-      hayOtro: !!state.remote, yoGrabo: !!state.rec, otroGraba: st ? st.recording : false,
+      hayOtro: !!state.remote, yoGrabo: !!state.rec && !state.rec.stopping, otroGraba: st ? st.recording : false,
       msGrabando: state.rec ? localNow() - state.rec.startLocal : 0,
     });
     const rec = $('#remoteRec');
@@ -1371,7 +1582,8 @@
 
     // Si el micro de la otra persona llega bajo o satura, también se ve aquí (sobre todo para quien dirige).
     const mic = $('#remoteMic');
-    mic.textContent = Llamada.avisoDeMicro(st && st.mic, { nombre: state.remote?.name || 'la otra persona' });
+    const nombre = state.remote?.name || 'la otra persona';
+    mic.textContent = [Llamada.avisoDeMicro(st && st.mic, { nombre }), Llamada.avisoDeEco(st && st.eco, { nombre })].filter(Boolean).join(' · ');
     mic.hidden = !mic.textContent;
 
     const box = $('#remoteUploads');
@@ -1395,6 +1607,8 @@
     for (const u of todas.filter((x) => x.finished)) await u.deleteLocal().catch(() => {});
     const stored = [];
     for (const u of todas.filter((x) => !x.finished)) {
+      // De una prueba de 10 s que quedó a medias no hay nada que rescatar.
+      if (u.info.prueba && Date.now() - u.updatedAt > 10 * 60 * 1000) { await u.deleteLocal().catch(() => {}); continue; }
       // Lo de una página que se cerró grabando, si el servidor lo tiene entero, también se borra.
       if (await u.reclamar().catch(() => false)) Registro.anotar('almacen-reclamado', { sesion: u.info.session, pista: u.info.kind, mb: Math.round((u.bytesTotal || 0) / 1048576) });
       else stored.push(u);
@@ -1410,7 +1624,8 @@
       const up = document.createElement('button'); up.type = 'button'; up.className = 'link'; up.textContent = 'Subir';
       const dl = document.createElement('button'); dl.type = 'button'; dl.className = 'link'; dl.textContent = 'Descargar';
       const rm = document.createElement('button'); rm.type = 'button'; rm.className = 'link danger'; rm.textContent = 'Borrar';
-      up.onclick = () => {
+      up.onclick = async () => {
+        await u.ponerAlDia().catch(() => {});
         u.onchange = () => { up.textContent = u.finished ? 'Subido ✓' : u.error ? 'Reintentando…' : `${Math.round((u.acked / Math.max(1, u.count)) * 100)}%`; };
         if (!u.finishInfo) u.finishInfo = { startedAtServer: null, endedAtServer: null, recovered: true };
         u._kick();
@@ -1478,6 +1693,15 @@
       if (!document.hidden && state.rec) requestWakeLock();
       if (document.hidden && state.rec && isIOS) toast('En iPad no salgas de Safari mientras grabas: la cámara se detiene.', 'warn');
     });
+    $('#btnPrueba').addEventListener('click', async () => {
+      $('#btnPrueba').disabled = true;
+      toast('Prueba de 10 segundos: hablen los dos como en el episodio.', '', 8000);
+      try { await requestRecord('start', { prueba: true }); } catch (err) { $('#btnPrueba').disabled = !!state.rec; toast(err.message, 'error'); }
+    });
+    $('#marcaTexto').addEventListener('submit', (e) => { e.preventDefault(); guardarTexto(); });
+    $('#btnGuion').addEventListener('click', () => editarGuion(true));
+    $('#btnGuionCancelar').addEventListener('click', () => editarGuion(false));
+    $('#guionEditar').addEventListener('submit', (e) => { e.preventDefault(); guardarGuion(); });
     $('#btnCorte').addEventListener('click', () => marcar('corte'));
     $('#btnBueno').addEventListener('click', () => marcar('bueno'));
     // Teclas C (✂) y B (★) mientras se graba, salvo si se está escribiendo en un campo.
@@ -1487,6 +1711,7 @@
       const tecla = e.key.toLowerCase();
       if (tecla === 'c') marcar('corte');
       else if (tecla === 'b') marcar('bueno');
+      else if (tecla === 'enter' && !$('#marcaTexto').hidden && e.target.tagName !== 'BUTTON') { e.preventDefault(); $('#marcaTextoCampo').focus(); }
     });
   }
 

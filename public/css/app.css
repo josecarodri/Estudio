@@ -125,3 +125,26 @@ code { background: var(--bg); padding: 2px 6px; border-radius: 6px; font-size: 1
 .recuperar p { margin: 0 0 12px; }
 .recuperar-acciones { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .recuperar-acciones .primary { padding: 14px 20px; font-size: 16px; }
+
+/* Prueba previa, resultado al parar, texto de la ★ y guion. */
+body.recording #btnPrueba { display: none; }
+textarea { font: inherit; width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); margin-top: 4px; resize: vertical; }
+.marca-texto { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; }
+.marca-texto label { margin: 0; }
+.marca-texto input { width: min(320px, 100%); margin: 0; }
+.revision { border-width: 2px; }
+.revision.bien { border-color: var(--ok); }
+.revision.avisos, .revision.esperando { border-color: var(--warn); }
+.revision.mal { border-color: var(--rec); }
+.revision p { margin: 0 0 10px; }
+.revision ul { margin: 4px 0 10px; padding-left: 20px; }
+.revision li.mal { color: var(--rec); }
+.revision li.aviso { color: var(--warn); }
+.revision video { display: block; width: min(480px, 100%); border-radius: 10px; margin: 8px 0; background: #000; }
+.guion-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.guion ol { margin: 8px 0; padding-left: 28px; }
+.guion li { padding: 3px 0; }
+.guion li.hecho { color: var(--muted); }
+.guion li.ahora { font-weight: 700; }
+.guion li button { padding: 6px 12px; margin-left: 10px; }
+.guion-notas { white-space: pre-wrap; margin: 8px 0 0; }

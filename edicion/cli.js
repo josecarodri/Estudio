@@ -1381,7 +1381,8 @@ function cmdEpisodio(args) {
       const g = AU.guiasDeMarcas(receta, enVivo, tramos);
       receta = { ...receta, guides: [...(receta.guides || []), ...g.guias] };
       const buenos = enVivo.filter((m) => m.tipo === 'bueno').length;
-      console.log(`  marcas en vivo: ${buenos} ★, ${enVivo.length - buenos} ✂ (en el proyecto como guías)`);
+      const temas = enVivo.filter((m) => m.tipo === 'tema').length;
+      console.log(`  marcas en vivo: ${buenos} ★, ${enVivo.length - buenos - temas} ✂${temas ? `, ${temas} tema(s)` : ''} (en el proyecto como guías)`);
       if (g.sinCortar) {
         console.log(`  aviso   ${g.sinCortar} tramo(s) ✂ marcados en vivo NO se cortan: si sobran, aprueba su propuesta (ver montaje/propuesta.md)`);
       }
@@ -1923,7 +1924,7 @@ function textoDelMontaje(r, config, { transcribirSiFalta }) {
 function paqueteYoutube(r, config, { transcribirSiFalta }) {
   const texto0 = textoDelMontaje(r, config, { transcribirSiFalta });
   if (!texto0) return null;
-  const { mapa, transcripciones, palabras } = texto0;
+  const { mapa, transcripciones, palabras, partes } = texto0;
   const nombre = path.basename(r.base);
   fs.mkdirSync(r.entrega, { recursive: true });
   const cues = YT.subtitulos(palabras);
@@ -1935,7 +1936,12 @@ function paqueteYoutube(r, config, { transcribirSiFalta }) {
     ...YT.indice(palabras).map((l) => `- ${l}`), '',
   ].join('\n'), 'utf8');
 
-  const cap = YT.resolverCapitulos(config.capitulos, { mapa, transcripciones });
+  // Sin capítulos elegidos, los temas del guion que se marcaron al grabar.
+  const deTemas = !(config.capitulos || []).length;
+  const cap = YT.resolverCapitulos(deTemas
+    ? YT.capitulosDeTemas(mapa, partes.flatMap((p) => AU.marcasEnVivo(p, r.montaje).filter((m) => m.tipo === 'tema').map((m) => ({ parte: Number(p.id), t: m.desde, titulo: m.texto }))))
+    : config.capitulos, { mapa, transcripciones });
+  if (deTemas && cap.capitulos.length) cap.avisos.push('los capítulos salen de los temas marcados al grabar: revisa títulos y tiempos (para cambiarlos, «capitulos» en el episodio.json del episodio)');
   const yt = config.youtube || {};
   const texto = YT.descripcion({ resumen: config.resumen, capitulos: cap.capitulos, pie: yt.pie });
   fs.writeFileSync(path.join(r.entrega, `${nombre}.descripcion.txt`), `${texto}\n`, 'utf8');
@@ -1987,7 +1993,7 @@ function cmdShorts(args) {
     for (const m of AU.marcasEnVivo(parte, r.montaje)) {
       if (m.tipo !== 'bueno') continue;
       const t = YT.aFinal(mapa, Number(parte.id), m.desde)[0];
-      if (t !== undefined) momentos.push({ t, nombre: m.nombre });
+      if (t !== undefined) momentos.push({ t, nombre: m.nombre, texto: m.texto });
     }
   }
   const num = (v, d) => (v !== undefined && Number.isFinite(Number(v)) ? Number(v) : d);
@@ -2007,13 +2013,15 @@ function cmdShorts(args) {
   const lista = [];
   const compositing = compositingThatLoads().service;
   const docVersion = elegirFormato(args.flags['doc-version']).docVersion;
+  const { encuadres, notas } = SH.encuadresDe(final, rangos, config.encuadre);
+  for (const n of notas) console.log(`  encuadre ${n}`);
   AU.marcarFase(r, 'shorts', `${rangos.length} short(s)`);
   for (const [i, x] of rangos.entries()) {
     const salida = path.join(r.entrega, 'shorts', `${nombre}-short-${i + 1}.mp4`);
     console.log(`short ${i + 1}: ${segundosAReloj(x.desde)} → ${segundosAReloj(x.hasta)} (${(x.hasta - x.desde).toFixed(0)} s) · ${x.motivo}`);
     const res = SH.hacerShort({
       final, media: byId, desde: x.desde, hasta: x.hasta, palabras, dir: path.join(r.montaje, 'shorts'), salida,
-      melt: M.comandoMelt(melt), compositing, docVersion,
+      melt: M.comandoMelt(melt), compositing, docVersion, encuadres,
       // Con el mismo color y sonido que el episodio (antes salían sin color y sin el compresor).
       filtrosVideo: EP.filtrosVideo(config), filtrosAudio: EP.filtrosAudio(config), etiquetasColor: EP.COLOR_HD.etiquetas, filtroColor: EP.COLOR_HD.filtro, // los verticales de melt son HD
     });

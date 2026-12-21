@@ -1,5 +1,7 @@
 # Estudio v2 · Primera versión de prueba
 
+> Ya está unido a la versión principal (2026-12-21). Queda como guía de validación.
+
 La rama `estudio-v2` conserva los comandos y el formato de proyecto actuales. Para comparar resultados, usá una carpeta de episodio de prueba separada. Arrancá los dos navegadores con la misma versión. El servidor de esta rama conserva las grabaciones locales en su propia carpeta salvo que hayas configurado otra ruta.
 
 ## Durante la grabación

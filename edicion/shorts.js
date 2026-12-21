@@ -1,8 +1,8 @@
 /*
  * Shorts verticales (9:16) con los subtítulos grabados en la imagen, sacados del montaje final: los
  * buenos momentos marcados con ★ al grabar o los que se pongan en el episodio.json del episodio. Salen
- * con lo ya cortado y disimulado, y en sincronía. Cada cámara se recorta por el centro para llenar el
- * alto, y el plano doble pasa a una persona arriba y otra abajo.
+ * con lo ya cortado y disimulado, y en sincronía. Cada cámara se recorta por donde está la persona (ver
+ * encuadresDe) para llenar el alto, y el plano doble pasa a una persona arriba y otra abajo.
  *
  * Con zoom z, qtblend encaja la imagen (sin deformarla) en un rectángulo de z veces el cuadro: una de
  * 16:9 en un cuadro de 9:16 llena el alto con z = alto·(16/9)/ancho (3,16), y la mitad con la mitad.
@@ -26,9 +26,9 @@ const MAXIMO_S = 90;
 
 /*
  * La receta vertical de [desde, hasta) segundos del vídeo final. `aspectos`: { idClip: ancho/alto } de
- * cada cámara (16/9 si no se sabe). Los rótulos (pensados para el horizontal) no se ponen.
+ * cada cámara (16/9 si no se sabe); `encuadres`: { idClip: 0..1 }, dónde está la persona a lo ancho (0,5: el centro). Los rótulos (pensados para el horizontal) no se ponen.
  */
-function recetaVertical(final, desde, hasta, { ancho = 1080, alto = 1920, aspectos = {} } = {}) {
+function recetaVertical(final, desde, hasta, { ancho = 1080, alto = 1920, aspectos = {}, encuadres = {} } = {}) {
   const t = CUT.extraerTramo({ ...final, origenReferencia: 0 }, desde, hasta);
   const llena = (clip, parte) => Math.round(((alto * parte * (aspectos[clip] || 16 / 9)) / ancho) * 1000) / 1000;
   const edit = [];
@@ -42,6 +42,10 @@ function recetaVertical(final, desde, hasta, { ancho = 1080, alto = 1920, aspect
     if (e.track === 2) Object.assign(p, { zoom: llena(e.clip, 0.5), tilt: -alto / 4 });         // plano doble: abajo
     else if (e.anchoVisible || e.zoom === 0.5) Object.assign(p, { zoom: llena(e.clip, 0.5), tilt: alto / 4 });     // plano doble: arriba
     else p.zoom = llena(e.clip, 1);
+    // La imagen mide zoom·ancho: se corre para dejar a la persona en medio, sin llegar a enseñar el borde.
+    const sobra = Math.max(0, (p.zoom - 1) * ancho / 2);
+    const pan = Math.round(Math.max(-sobra, Math.min(sobra, (0.5 - (encuadres[e.clip] ?? 0.5)) * p.zoom * ancho)));
+    if (pan) p.pan = pan;
     edit.push(p);
   }
   const usados = new Set(edit.map((e) => e.clip));
@@ -53,6 +57,63 @@ function recetaVertical(final, desde, hasta, { ancho = 1080, alto = 1920, aspect
     edit: edit.sort((a, b) => a.at - b.at),
     guides: [],
   };
+}
+
+/*
+ * Dónde está la persona a lo ancho (0..1), por lo que se mueve: el fondo está quieto y quien habla no.
+ * `datos`: imágenes en gris de w×h, una detrás de otra. null si no se ve claro (casi nada se mueve, o se mueve todo).
+ */
+function encuadreDeImagenes(datos, w, h) {
+  const n = Math.floor(datos.length / (w * h));
+  if (n < 5) return null;
+  // La luz de cada imagen entera se descuenta: un cambio de exposición no es movimiento.
+  const media = [];
+  for (let f = 0; f < n; f += 1) { let s = 0; for (let i = 0; i < w * h; i += 1) s += datos[f * w * h + i]; media.push(s / (w * h)); }
+  const columnas = new Array(w).fill(0);
+  for (let i = 0; i < w * h; i += 1) {
+    let s = 0; let sq = 0;
+    for (let f = 0; f < n; f += 1) { const v = datos[f * w * h + i] - media[f]; s += v; sq += v * v; }
+    const desviacion = Math.sqrt(Math.max(0, sq / n - (s / n) ** 2));
+    if (desviacion > 4) columnas[i % w] += Math.min(40, desviacion);   // menos de 4 es ruido de la cámara
+  }
+  const total = columnas.reduce((a, b) => a + b, 0);
+  if (total < w) return null;
+  const en = (q) => { let a = 0; for (let c = 0; c < w; c += 1) { a += columnas[c]; if (a >= q * total) return (c + 0.5) / w; } return 1; };
+  return en(0.9) - en(0.1) > 0.65 ? null : Math.round(en(0.5) * 100) / 100;
+}
+
+/*
+ * El encuadre de cada cámara que sale en los shorts: el de la configuración ({ jc: 0.42 }) o, si no está, el que
+ * dice el movimiento en esos mismos ratos. Devuelve { encuadres: { idClip: 0..1 }, notas }.
+ */
+function encuadresDe(final, rangos, config = {}) {
+  const fps = Number(final.project.fps);
+  const encuadres = {};
+  const notas = [];
+  const vistas = {};
+  for (const e of final.edit) {
+    if (e.audioTrack || e.video === false || !/cam_/.test(String(e.clip))) continue;
+    for (const x of rangos) {
+      const a = Math.max(e.at, x.desde * fps);
+      const b = Math.min(e.at + e.duration, x.hasta * fps);
+      if (b - a >= fps) (vistas[e.clip] = vistas[e.clip] || []).push({ desde: (e.in + a - e.at) / fps, dura: Math.min(20, (b - a) / fps) });
+    }
+  }
+  const [w, h] = [96, 54];
+  for (const [clip, ratos] of Object.entries(vistas)) {
+    const persona = CUT.personaDeClip(clip);
+    const fijo = Number((config || {})[persona] ?? NaN);
+    if (fijo >= 0 && fijo <= 1) { encuadres[clip] = fijo; continue; }
+    const archivo = (final.media.find((m) => m.id === clip) || {}).path;
+    const trozos = ratos.slice(0, 6).map((t) => spawnSync('ffmpeg', ['-v', 'error', '-ss', String(t.desde), '-i', archivo, '-t', String(t.dura), '-an',
+      '-vf', `fps=2,scale=${w}:${h},format=gray`, '-f', 'rawvideo', '-'], { maxBuffer: 64 * 1024 * 1024, timeout: 120000 }).stdout || Buffer.alloc(0));
+    const c = encuadreDeImagenes(Buffer.concat(trozos), w, h);
+    if (c === null) { notas.push(`de ${clip}: no se ve claro dónde está; por el centro`); continue; }
+    // Un cálculo por movimiento no aparta nunca mucho del centro: si alguien está más al borde, se pone a mano.
+    encuadres[clip] = Math.max(0.3, Math.min(0.7, c));
+    notas.push(`de ${clip}: ${encuadres[clip]} (para fijarlo, «encuadre»: { "${persona}": ${encuadres[clip]} } en el episodio.json del equipo)`);
+  }
+  return { encuadres, notas };
 }
 
 /*
@@ -117,7 +178,7 @@ function rangosDeShorts({ entradas, momentos, palabras, total, antes = 40, despu
   for (const m of momentos || []) {
     const r = ajustarAFrases(palabras, Math.max(0, m.t - antes), Math.min(total, m.t + despues), { maximo });
     if (rangos.some((x) => x.desde < r.hasta && r.desde < x.hasta)) continue; // dos ★ seguidas: un solo short
-    rangos.push({ ...r, motivo: `★ de ${m.nombre || 'alguien'} en ${YT.tiempoSrt(m.t).slice(3, 8)}` });
+    rangos.push({ ...r, motivo: `★ ${m.texto ? `«${m.texto}» ` : ''}de ${m.nombre || 'alguien'} en ${YT.tiempoSrt(m.t).slice(3, 8)}` });
   }
   return { rangos, avisos };
 }
@@ -170,7 +231,7 @@ function hacerShort(h) {
   fs.mkdirSync(path.dirname(h.salida), { recursive: true });
   const aspectos = {};
   for (const [id, m] of Object.entries(h.media || {})) if (m && m.width && m.height) aspectos[id] = m.width / m.height;
-  const receta = recetaVertical(h.final, h.desde, h.hasta, { aspectos });
+  const receta = recetaVertical(h.final, h.desde, h.hasta, { aspectos, encuadres: h.encuadres });
   const fps = Number(receta.project.fps);
   const huella = crypto.createHash('sha1').update(JSON.stringify({ edit: receta.edit, media: receta.media, d: [h.desde, h.hasta] })).digest('hex').slice(0, 12);
   const vertical = path.join(h.dir, `vertical-${huella}.mp4`);
@@ -200,4 +261,4 @@ function hacerShort(h) {
   return { segundos: Math.round((h.hasta - h.desde) * 10) / 10, subtitulos: cues.length };
 }
 
-module.exports = { recetaVertical, ajustarAFrases, rangosDeShorts, subtitulosDelShort, aAss, hacerShort, buscar };
+module.exports = { encuadreDeImagenes, encuadresDe, recetaVertical, ajustarAFrases, rangosDeShorts, subtitulosDelShort, aAss, hacerShort, buscar };

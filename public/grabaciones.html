@@ -18,11 +18,7 @@
       <p>Todas las pistas de una sesión llevan un <strong>pitido de 1 kHz</strong> (claqueta digital) grabado a la misma hora exacta
         en ambos dispositivos, y otro 1 s antes del final. En tu editor (Premiere, DaVinci Resolve, Final Cut…) alinea las pistas por ese pitido o por la
         forma de onda; o colócalas desplazadas lo que indica la columna <em>Empieza en</em>.</p>
-      <p>Para obtener archivos ya alineados, con la misma duración y a velocidad de fotogramas constante, haz doble clic en
-        <strong>Alinear grabaciones (Windows).bat</strong> (o ejecuta <code>npm run alinear</code>) en la carpeta del estudio. Requiere <a href="https://ffmpeg.org/download.html" target="_blank" rel="noopener">ffmpeg</a> (en Windows: <code>winget install Gyan.FFmpeg</code>).
-        Además corrige la deriva entre los relojes de los dos dispositivos usando el pitido final.
-        En esos archivos los pitidos quedan silenciados (usa <code>--mantener-pitido</code> si lo quieres conservar).</p>
-      <p>Para el podcast no hace falta descargar nada: el editor (<code>node cli.js importar --copiar</code>, en la carpeta
+      <p>Para el podcast no hace falta descargar nada: el editor (<code>node cli.js preparar</code>, en la carpeta
         <code>edicion</code>) copia las sesiones directamente de esta carpeta, en orden y con su <code>session.json</code>.
         Si las descargas, cada archivo llega con su sesión delante del nombre para que no se confundan.</p>
     </section>
@@ -53,11 +49,10 @@
         }).join('');
         const card = document.createElement('section');
         card.className = 'card';
-        card.innerHTML = `<h2>${esc(s.id)} <span class="pill">sala ${esc(s.room)}</span></h2>
+        card.innerHTML = `<h2>${esc(s.id)} <span class="pill">sala ${esc(s.room)}</span>${s.prueba ? ' <span class="pill">prueba (se borra sola)</span>' : ''}</h2>
           <table><thead><tr><th>Persona</th><th>Pista</th><th>Archivo</th><th>Empieza en</th><th>Pitido en</th><th>Estado</th></tr></thead>
           <tbody>${rows || '<tr><td colspan="6" class="muted">Sin pistas</td></tr>'}</tbody></table>
-          <p class="muted small">Carpeta: <code>grabaciones/${esc(s.room)}/${esc(s.id)}/</code> · alinear solo esta sesión:
-          <code>npm run alinear -- grabaciones/${esc(s.room)}/${esc(s.id)}</code></p>`;
+          <p class="muted small">Carpeta: <code>grabaciones/${esc(s.room)}/${esc(s.id)}/</code></p>`;
         box.appendChild(card);
       }
     }).catch((e) => { document.getElementById('sessions').textContent = `Error: ${e.message}`; });

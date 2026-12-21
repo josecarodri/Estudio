@@ -267,3 +267,29 @@ test('REC exige muestras WAV y datos recientes de cada grabador', () => {
   assert.equal(salud({ videos: [{ ...v, activo: false }] }), 'sin datos de cámara');
   assert.equal(salud({ videos: [{ ...v, error: true }] }), 'error de cámara');
 });
+
+test('fugaDeAudio: solo si mi micro repite lo que llega del otro', () => {
+  let semilla = 7;
+  const azar = () => { semilla = (semilla * 16807) % 2147483647; return semilla / 2147483647; };
+  // Habla en frases de 1 a 3 s con altibajos de sílabas; entre medias, silencio.
+  const voz = (n) => { const x = []; while (x.length < n) { const largo = 10 + azar() * 20; for (let i = 0; i < largo; i++) x.push(-18 - azar() * 18); for (let i = 0; i < 5 + azar() * 15; i++) x.push(-90); } return x.slice(0, n); };
+  const otro = voz(200); const yo = voz(200);
+  const mezcla = (...db) => 10 * Math.log10(db.reduce((s, d) => s + 10 ** (d / 10), 0));
+  const tramos = (mic) => otro.map((o, i) => ({ otro: o, rms: mic(i) }));
+  assert.strictEqual(L.fugaDeAudio(tramos((i) => mezcla(-65, (otro[i - 2] ?? -90) - 15))), true, 'altavoz');
+  assert.strictEqual(L.fugaDeAudio(tramos((i) => mezcla(-65, yo[i]))), false, 'hablamos los dos, con auriculares');
+  assert.strictEqual(L.fugaDeAudio(tramos((i) => (otro[i] > -45 ? -65 : -20 - azar() * 15))), false, 'por turnos');
+  assert.strictEqual(L.fugaDeAudio(tramos(() => -65)), false, 'yo callado');
+  // El eco es del otro: lo que me llega es mi voz, después de mí.
+  assert.strictEqual(L.fugaDeAudio(yo.map((v, i) => ({ rms: mezcla(-65, v), otro: (yo[i - 3] ?? -90) - 10 }))), false, 'eco del otro lado');
+  assert.strictEqual(L.fugaDeAudio(yo.map((v) => ({ rms: v }))), false, 'sin nadie');
+});
+
+test('lo que se dice al parar', () => {
+  assert.match(L.textoDeRevision({ estado: 'esperando', faltan: [{ nombre: 'DJ', pista: 'cámara' }] }).detalle, /Falta DJ: cámara\. No cierren/);
+  assert.match(L.textoDeRevision({ estado: 'bien' }).detalle, /Ya pueden cerrar/);
+  assert.doesNotMatch(L.textoDeRevision({ estado: 'avisos' }).detalle, /Ya pueden/);
+  assert.strictEqual(L.textoDeDespues({ copia: 'no', preparar: 'no' }), '');
+  assert.match(L.textoDeDespues({ copia: 'copiando', preparar: 'pendiente' }), /seguir encendido/);
+  assert.doesNotMatch(L.textoDeDespues({ copia: 'hecha', preparar: 'hecho' }), /seguir encendido/);
+});
