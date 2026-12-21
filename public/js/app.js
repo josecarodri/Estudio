@@ -8,22 +8,9 @@
 
   const RESOLUTIONS = {
     '720': { width: 1280, height: 720, bitrate: 5_000_000 },
-    '1080': { width: 1920, height: 1080, bitrate: 10_000_000, bitratePc: 6_000_000 },
+    '1080': { width: 1920, height: 1080, bitrate: 10_000_000 },
     '2160': { width: 3840, height: 2160, bitrate: 35_000_000 },
   };
-  /*
-   * El grabador MP4 de Chrome y Edge cierra la página de golpe cuando un archivo llega a 4 GiB (comprobado en
-   * Chromium 153; fueron las caídas de JC a los 58:45 y 59:02, grabando a 10 Mbps). Dos defensas:
-   *  - En el PC, 1080p se graba a 6 Mbps (`bitratePc`): el archivo no llega al límite hasta pasados los 85 min.
-   *  - Si aun así se acerca (3,8 GiB), la página hace sola un relevo: sigue en un tramo nuevo de la misma grabación
-   *    (jc-2…), sin tocar la llamada y sin perder sonido (el micro pasa de un archivo al otro en la misma muestra).
-   * `?relevoMb=` es para probarlo.
-   */
-  const RELEVO_BYTES = (() => {
-    const mb = Number(new URLSearchParams(location.search).get('relevoMb'));
-    return mb > 0 ? { limite: mb * 2 ** 20, forzado: true } : { limite: 3.8 * 2 ** 30, forzado: false };
-  })();
-  const RELEVO_MARGEN_MS = 1000;   // tiempo para preparar el tramo nuevo antes del instante del cambio
   const BEEP_HZ = 1000;
   const BEEP_SEC = 0.25;
 
@@ -48,10 +35,11 @@
     micEstado: null,
     micVozDb: null,
     wakeLock: null,
+    remoteAusente: false, // la otra persona perdió la conexión con la sala y se espera a que vuelva
+    sinConectarDesde: 0,  // desde cuándo la llamada no está conectada (para rehacerla si se atasca)
+    esperaLlamada: 20000, // cuánto se espera antes de rehacerla; se dobla en cada intento fallido
     recuperando: false,   // se entró para retomar una grabación tras una caída de la página
     corteAbierto: null,   // tramo «✂ cortar» abierto en la sala: { inicio (hora del servidor), nombre }
-    problema: '',         // lo que impide que la grabación de esta página esté saliendo bien (cámara parada…)
-    discoLibre: null,     // bytes libres en el disco del PC del estudio (lo dice el servidor)
   };
 
   // Marca en el navegador mientras se graba: si la página muere, al reabrir sigue ahí y permite retomar.
@@ -108,8 +96,10 @@
       $('#secureWarning').hidden = false;
     }
     $('#btnPreview').addEventListener('click', () => startPreview().catch(showMediaError));
-    $('#camera').addEventListener('change', () => startPreview().catch(showMediaError));
-    $('#mic').addEventListener('change', () => startPreview().catch(showMediaError));
+    // Lo que se elige a mano se recuerda para la próxima vez (el navegador, si no, da su predeterminado, que en el
+    // PC a veces es el micro de la webcam).
+    $('#camera').addEventListener('change', () => startPreview().then(() => guardarDispositivos('cam')).catch(showMediaError));
+    $('#mic').addEventListener('change', () => startPreview().then(() => guardarDispositivos('mic')).catch(showMediaError));
     $('#resolution').addEventListener('change', () => state.localStream && startPreview().catch(showMediaError));
     $('#headphones').addEventListener('change', () => state.localStream && startPreview().catch(showMediaError));
     $('#setupForm').addEventListener('submit', (e) => { e.preventDefault(); join().catch((err) => { console.error(err); toast(err.message, 'error'); }); });
@@ -156,8 +146,16 @@
   async function startPreview() {
     const res = RESOLUTIONS[$('#resolution').value] || RESOLUTIONS['1080'];
     const processing = !$('#headphones').checked;
-    const camId = $('#camera').value;
-    const micId = $('#mic').value;
+    let camId = $('#camera').value;
+    let micId = $('#mic').value;
+    if (!camId || !micId) {
+      // Aún sin lista (primera vista previa): los que se eligieron la última vez, si siguen conectados.
+      const lista = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+      if (!camId) camId = Llamada.dispositivoGuardado(leerGuardado('cam'), lista.filter((d) => d.kind === 'videoinput')) || '';
+      const micros = lista.filter((d) => d.kind === 'audioinput');
+      // Si no hay ninguno guardado, el predeterminado de Windows: Edge a veces abre el de la webcam aunque no lo sea.
+      if (!micId) micId = Llamada.dispositivoGuardado(leerGuardado('mic'), micros) || Llamada.microPredeterminado(micros) || '';
+    }
     if (state.localStream) state.localStream.getTracks().forEach((t) => t.stop());
     // Como mucho 30 fps: el montaje va a 30, y una cámara a 60 gasta el doble de bits por segundo en
     // fotogramas que luego se tiran (peor calidad por fotograma) y el doble de trabajo al editar.
@@ -198,9 +196,14 @@
   async function fillDevices() {
     const devices = await navigator.mediaDevices.enumerateDevices();
     const fill = (sel, kind, current) => {
-      const prev = sel.value || current;
+      // Sin los alias «Predeterminado - …» / «Comunicaciones - …»: repiten un micro de la lista. Si el que está
+      // abierto es un alias, se marca el micro real al que apunta.
+      const lista = Llamada.sinAlias(devices.filter((d) => d.kind === kind));
+      const abierto = devices.find((d) => d.kind === kind && d.deviceId === (sel.value || current));
+      const prev = !abierto || lista.includes(abierto) ? (sel.value || current)
+        : Llamada.dispositivoGuardado({ etiqueta: abierto.label }, lista) || (sel.value || current);
       sel.innerHTML = '';
-      devices.filter((d) => d.kind === kind).forEach((d, i) => {
+      lista.forEach((d, i) => {
         const o = document.createElement('option');
         o.value = d.deviceId;
         o.textContent = d.label || `${kind === 'videoinput' ? 'Cámara' : 'Micrófono'} ${i + 1}`;
@@ -212,6 +215,36 @@
     const at = state.localStream?.getAudioTracks()[0];
     fill($('#camera'), 'videoinput', vt?.getSettings().deviceId);
     fill($('#mic'), 'audioinput', at?.getSettings().deviceId);
+    revisarMicroWebcam(devices);
+  }
+
+  /** { id, etiqueta } del micro ('mic') o la cámara ('cam') que se eligió la última vez, o null. */
+  function leerGuardado(tipo) {
+    try { return JSON.parse(localStorage.getItem(`estudio.${tipo}`) || 'null'); } catch { return null; }
+  }
+  /** Recuerda el micro y/o la cámara en uso (los de la vista previa, que son los que de verdad se abrieron). */
+  function guardarDispositivos(...tipos) {
+    const pistas = { mic: state.localStream?.getAudioTracks()[0], cam: state.localStream?.getVideoTracks()[0] };
+    for (const tipo of tipos.length ? tipos : ['mic', 'cam']) {
+      const t = pistas[tipo];
+      if (!t) continue;
+      try { localStorage.setItem(`estudio.${tipo}`, JSON.stringify({ id: t.getSettings().deviceId, etiqueta: t.label })); } catch { /* sin almacenamiento */ }
+    }
+  }
+
+  /** Aviso (y registro) si el micro en uso es el de una webcam habiendo otro mejor. */
+  function revisarMicroWebcam(devices) {
+    const elegido = state.localStream?.getAudioTracks()[0]?.label || '';
+    const otros = devices.filter((d) => d.kind === 'audioinput').map((d) => d.label);
+    const texto = Llamada.avisoDeMicroWebcam(elegido, otros);
+    const aviso = $('#micWebcamAviso');
+    aviso.textContent = texto;
+    aviso.hidden = !texto;
+    if (texto && state.avisadoWebcam !== elegido) {
+      state.avisadoWebcam = elegido;
+      toast(texto, 'warn');
+      Registro.anotar('micro-webcam', { etiqueta: elegido });
+    }
   }
 
   // ------------------------------------------------------------------ audio (WebAudio)
@@ -358,14 +391,14 @@
     $('#btnJoin').disabled = true;
     try {
       if (!state.localStream) await startPreview();
-      await setupAudio();           // dentro del clic: necesario en iPad
+      guardarDispositivos();
+      // Dentro del clic: necesario en iPad. Si un intento anterior de entrar falló a medias, se aprovecha el audio ya montado.
+      if (state.audio) await state.ctx.resume(); else await setupAudio();
       const cfg = await fetch('/api/config').then((r) => r.json()).catch(() => null);
       if (cfg?.iceServers) state.iceServers = cfg.iceServers;
       state.publicUrl = cfg?.publicUrl || '';
       state.accessKey = cfg?.accessKey || '';
       state.hasTurn = !!cfg?.turn;
-      state.discoLibre = cfg?.discoLibre ?? null;
-      avisarEspacio();
       state.clock = await Clock.sample(12);
     } finally {
       $('#btnJoin').disabled = false;
@@ -384,30 +417,20 @@
     esperarEnlace();
     updateClock(state.clock);
     Registro.iniciar({ room, peer: state.me.id, nombre: name, latido: latidoDatos });
-    Registro.anotar('sala', { sala: room, nombre: name, dispositivo: state.me.device, resolucion: $('#resolution').value });
+    Registro.anotar('sala', {
+      sala: room, nombre: name, dispositivo: state.me.device, resolucion: $('#resolution').value,
+      micro: state.localStream?.getAudioTracks()[0]?.label, camara: state.localStream?.getVideoTracks()[0]?.label,
+      auriculares: $('#headphones').checked ? 'si' : 'no',
+    });
     connectEvents();
     // Red de seguridad por si se pierde una orden de grabar o de parar (un corte justo entonces), y el
     // estado propio repetido de vez en cuando por si la otra página se perdió el último.
     setInterval(vigilarGrabacion, 5000);
     setInterval(sendStatus, 5000);
+    setInterval(vigilarLlamada, 5000);
     window.addEventListener('beforeunload', (e) => {
       if (state.rec || state.uploaders.some((u) => !u.finished)) { e.preventDefault(); e.returnValue = ''; }
     });
-  }
-
-  /**
-   * Antes de grabar: que haya sitio. En el PC del estudio se guarda todo (unos 10 GB por episodio); en cada
-   * dispositivo, lo suyo hasta que se sube. Se pide además al navegador que no borre lo guardado si anda justo.
-   */
-  async function avisarEspacio() {
-    const gb = (n) => (n / 2 ** 30).toFixed(1);
-    try {
-      navigator.storage?.persist?.().catch(() => {});
-      const aviso = Llamada.avisoDeEspacio({ discoLibre: state.discoLibre, propio: await navigator.storage?.estimate?.() });
-      if (!aviso) return;
-      Registro.anotar('espacio-justo', { disco_gb: state.discoLibre == null ? undefined : gb(state.discoLibre), aviso });
-      toast(aviso, 'warn', 15000);
-    } catch { /* sin datos de espacio: no se avisa */ }
   }
 
   /**
@@ -420,12 +443,9 @@
     if (vigilando || state.rec?.stopping) return;
     vigilando = true;
     try {
-      // Si esta página graba, lo dice: un servidor que se reinició a media grabación la recupera así.
-      const grabo = state.rec && !state.rec.stopping ? `?grabo=${encodeURIComponent(state.rec.session.id)}` : '';
-      const r = await fetch(`/api/rooms/${encodeURIComponent(state.room)}/sesion${grabo}`, { cache: 'no-store' });
+      const r = await fetch(`/api/rooms/${encodeURIComponent(state.room)}/sesion`, { cache: 'no-store' });
       if (!r.ok) return;
-      const { session, discoLibre } = await r.json();
-      state.discoLibre = discoLibre ?? null;
+      const { session } = await r.json();
       aplicarMarcas(session);   // por si se perdió el aviso de un tramo ✂ abierto o cerrado
       const accion = Llamada.alRecibirGrabacion({ recuperando: false, grabando: !!state.rec, miSesion: state.rec?.session.id, sesion: session });
       if (accion === 'nada' || Llamada.esPronto({ accion, sesion: session, ahora: serverNow() })) return;
@@ -457,6 +477,28 @@
       marcarRecuperacion(null);
       toast('La grabación ya había terminado. Los archivos que no se llegaron a subir aparecen en «Grabaciones sin terminar de subir».', 'warn');
     }
+  }
+
+  /**
+   * Si la llamada lleva un rato sin conectar (se perdió la oferta o la respuesta, o se cayó y no vuelve sola), se
+   * rehace: esta página se pone a esperar una oferta y se la pide a la otra, igual que cuando alguien vuelve con
+   * la llamada muerta. Cada intento espera el doble (hasta 2 min) para no insistir sin fin entre dos redes que no
+   * conectan sin TURN. No afecta a la grabación local.
+   */
+  const ESPERA_LLAMADA_MS = 20000;
+  function vigilarLlamada() {
+    if (!state.pc || !state.remote) return;
+    const accion = Llamada.alVigilarLlamada({
+      estadoPc: state.pc.connectionState, msSinConectar: localNow() - state.sinConectarDesde, esperaMs: state.esperaLlamada,
+      otroAusente: state.remoteAusente, salaConectada: state.events?.readyState === 1,
+    });
+    if (accion !== 'rehacer') return;
+    Registro.anotar('llamada-atascada', { estado: state.pc.connectionState, ice: state.pc.iceConnectionState, s: Math.round((localNow() - state.sinConectarDesde) / 1000) });
+    state.esperaLlamada = Math.min(state.esperaLlamada * 2, 120000);
+    const otro = state.remote;
+    state.rehaciendo = true;
+    startCall(otro, false);
+    sendSignal(otro.id, { reiniciar: true });
   }
 
   function updateClock(c) {
@@ -504,6 +546,7 @@
       welcome: onWelcome,
       'peer-joined': (p) => {
         const mismoRemoto = state.remote?.id === p.id;
+        if (mismoRemoto) state.remoteAusente = false;
         const accion = Llamada.alEntrarOtro({ volvio: p.volvio, mismoRemoto, estadoPc: state.pc?.connectionState });
         Registro.anotar('persona-entra', { nombre: p.name, volvio: !!p.volvio, accion, pc: state.pc?.connectionState });
         if (accion === 'mantener') {
@@ -520,6 +563,7 @@
       },
       'peer-away': ({ id, graciaMs }) => {
         if (state.remote?.id !== id) return;
+        state.remoteAusente = true;
         Registro.anotar('persona-ausente', { nombre: state.remote.name, gracia_s: graciaMs / 1000, pc: state.pc?.connectionState });
         toast(`${state.remote.name} ha perdido la conexión con la sala. Se espera a que vuelva…`, 'warn');
       },
@@ -538,13 +582,10 @@
         if (state.rec && state.rec.session.id !== d.id) { aplicarGrabacion('cambiar', d); return; }
         startRecording(d).catch((err) => { console.error(err); toast(`Error al grabar: ${err.message}`, 'error'); });
       },
-      'record-stop': (d) => {
-        aplicarMarcas(d);
-        stopRecording(d);
-      },
+      'record-stop': (d) => { aplicarMarcas(d); stopRecording(d); },
       marca: (d) => {
         aplicarMarcas(d.session);
-        if (d.de === state.me.id || d.de === state.tramoId) return;   // quien la puso ya vio su aviso
+        if (d.de === state.me.id) return;   // quien la puso ya vio su aviso
         const aviso = Llamada.avisoDeMarca(d.marca, { propia: false });
         if (aviso) toast(aviso.texto, aviso.tipo);
       },
@@ -575,6 +616,7 @@
       Registro.anotar('bienvenida', { otro: otro.name, otro_ausente: !!otro.ausente, volvio: !!d.volvio, accion, pc: state.pc?.connectionState });
       // Si solo se cayó el canal de la sala y la llamada sigue viva, se conserva. Si no, soy el último en llegar: la inicio.
       if (accion !== 'mantener') startCall(otro, true);
+      state.remoteAusente = !!otro.ausente;
     } else {
       closeCall();
       setRemote(null);
@@ -602,6 +644,7 @@
       cam: v?.readyState,
       cam_apagada: v?.muted,
       mic: a?.readyState,
+      mic_etiqueta: a?.label,
       reloj_rtt_ms: Math.round(state.clock.rtt),
       subidas_pendientes: state.uploaders.filter((u) => !u.finished).length,
       subidas_con_error: state.uploaders.filter((u) => u.error).length,
@@ -611,6 +654,8 @@
       audio_retraso_ms: state.rec?.worklet?.startCtx && state.ctx
         ? Math.round((localNow() - state.rec.startLocal) - (state.ctx.currentTime - state.rec.worklet.startCtx) * 1000) : undefined,
       otro_graba: state.remoteStatus ? !!state.remoteStatus.recording : undefined,
+      // Lo que lleva la pista más grande: si la página muere, el último latido dice con cuánto (ver el límite de 4 GB).
+      pista_mayor_mb: state.rec ? Math.round(Math.max(0, ...state.uploaders.filter((u) => !u.finished).map((u) => u.bytesTotal)) / 1048576) : undefined,
       mic_nivel: state.micEstado || undefined,
       mic_voz_db: state.micVozDb ?? undefined,
     };
@@ -626,11 +671,23 @@
   }
 
   function sendSignal(to, data) {
-    state.signalChain = state.signalChain.then(() => fetch(`/api/rooms/${encodeURIComponent(state.room)}/signal`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      // `cid` identifica esta llamada: permite a la otra parte distinguir mensajes de una llamada anterior.
-      body: JSON.stringify({ from: state.me.id, to, data: { cid: state.callId, ...data } }),
-    })).catch((err) => console.warn('señal', err));
+    // `cid` identifica esta llamada (la de ahora, no la que haya cuando le toque salir): permite a la otra parte
+    // distinguir mensajes de una llamada anterior.
+    const body = JSON.stringify({ from: state.me.id, to, data: { cid: state.callId, ...data } });
+    // En orden, y con dos reintentos si la red falla un instante: una oferta perdida deja la llamada sin conectar.
+    const enviar = async () => {
+      for (let intento = 0; ; intento++) {
+        try {
+          const r = await fetch(`/api/rooms/${encodeURIComponent(state.room)}/signal`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+          if (r.status < 500) return;
+          throw new Error(`HTTP ${r.status}`);
+        } catch (err) {
+          if (intento >= 2) throw err;
+          await sleep(400 * (intento + 1));
+        }
+      }
+    };
+    state.signalChain = state.signalChain.then(enviar).catch((err) => Registro.anotar('senal-no-enviada', { mensaje: err.message }));
     return state.signalChain;
   }
 
@@ -648,6 +705,7 @@
     state.callId = randomId();
     state.remoteCid = null;
     if (offerer) state.rehaciendo = false;
+    state.sinConectarDesde = localNow();
     setRemote({ ...peer, stream: new MediaStream() });
     const pc = new RTCPeerConnection({ iceServers: state.iceServers });
     state.pc = pc;
@@ -673,11 +731,15 @@
       $('#remoteVideo').play().catch(() => {});
       if (e.track.kind === 'audio') connectRemoteAudio(stream);
     };
+    let antes = pc.connectionState;
     pc.onconnectionstatechange = () => {
+      if (state.pc !== pc) return;   // una llamada ya sustituida no cambia nada
       const st = pc.connectionState;
       Registro.anotar('llamada', { estado: st });
       $('#remoteState').textContent = { connected: '', connecting: 'conectando…', failed: 'sin conexión de vídeo', disconnected: 'reconectando…' }[st] ?? st;
-      if (st === 'connected') { state.rehaciendo = false; reportRoute(pc); }
+      if (st === 'connected') { state.rehaciendo = false; state.esperaLlamada = ESPERA_LLAMADA_MS; reportRoute(pc); }
+      else if (antes === 'connected') state.sinConectarDesde = localNow();   // el plazo de la vigilancia cuenta desde que se cayó
+      antes = st;
       if (st === 'failed') {
         if (state.offerer) pc.restartIce();
         toast(state.hasTurn
@@ -779,16 +841,27 @@
   }
 
   // ------------------------------------------------------------------ grabación
+  /*
+   * Formato de la grabación. Edge y Chrome, en WebM con H.264: en MP4 su grabador cierra la página cuando el
+   * archivo llega a 4 GB (unos 58 min a 1080p; así se cortaron varias grabaciones, y está reproducido con
+   * prueba-4gb.html). El WebM no tiene ese límite y el editor lo pasa a MP4 sin recodificar al importar.
+   * Safari (el iPad) sigue en MP4, que ahí no da problemas.
+   */
+  const esChromium = !isIOS && /Chrome\//.test(navigator.userAgent);
   function pickMime(kind) {
-    const video = [
+    const mp4 = [
       'video/mp4;codecs=avc1.640028,mp4a.40.2',
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
       'video/mp4;codecs=avc1,mp4a.40.2',
+    ];
+    const webm = [
+      'video/webm;codecs=h264,opus',
+      'video/webm;codecs=avc1,opus',
       'video/webm;codecs=vp9,opus',
       'video/webm;codecs=vp8,opus',
       'video/webm',
-      'video/mp4',
     ];
+    const video = esChromium ? [...webm, ...mp4, 'video/mp4'] : [...mp4, ...webm, 'video/mp4'];
     const list = kind === 'video' ? video : ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'];
     return list.find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
   }
@@ -807,48 +880,40 @@
    * como un tramo nuevo de la misma sesión. `retomada` dice que viene de una caída de la página.
    * La sincronía con el resto sigue saliendo de la hora de inicio de cada pista y de la grabación de la llamada.
    */
-  async function startRecording(sessionServidor, { tarde = false, retomada = false, relevo = null } = {}) {
-    if (state.rec && !relevo) return;   // en un relevo el tramo anterior sigue hasta el instante del cambio
-    // Cada relevo es un tramo con identificador propio (el servidor le da archivos propios: jc-2, jc-3…).
-    state.tramoId = relevo ? `${state.me.id}r${relevo.numero}` : state.me.id;
-    // Se libera el espacio de grabaciones anteriores ya subidas, sin esperar a que termine: borrar varios GB
-    // tarda, y esperando aquí la segunda toma empezaba tarde (podía perderse el pitido) y, como `state.rec`
-    // aún no estaba puesto, otra orden (la comprobación de cada 5 s, una reconexión) arrancaba otra grabación
-    // a la vez sobre los mismos archivos.
-    const subidas = state.uploaders.filter((u) => u.finished);
+  async function startRecording(sessionServidor, { tarde = false, retomada = false } = {}) {
+    if (state.rec) return;
+    // Se libera el espacio de grabaciones anteriores ya subidas.
+    for (const u of state.uploaders.filter((x) => x.finished)) await u.deleteLocal().catch(() => {});
     state.uploaders = state.uploaders.filter((u) => !u.finished);
-    for (const u of subidas) u.deleteLocal().catch(() => {});
 
-    const startLocal = relevo ? relevo.inicioLocal : tarde ? localNow() + 500 : sessionServidor.startAt - state.clock.offset;
+    const startLocal = tarde ? localNow() + 500 : sessionServidor.startAt - state.clock.offset;
     const beepLocal = tarde ? null : sessionServidor.beepAt - state.clock.offset;
     // Para este dispositivo la «hora de inicio programada» es la real; sin claqueta no hay pitido que medir.
     const session = tarde ? { ...sessionServidor, startAt: startLocal + state.clock.offset, beepAt: null } : sessionServidor;
     const res = RESOLUTIONS[$('#resolution').value] || RESOLUTIONS['1080'];
     const vs = state.localStream.getVideoTracks()[0].getSettings();
     const base = {
-      room: state.room, session: session.id, participant: state.tramoId, name: state.me.name, device: state.me.device,
+      room: state.room, session: session.id, participant: state.me.id, name: state.me.name, device: state.me.device,
+      // Con qué se grabó, para saberlo al editar (session.json).
+      micro: state.localStream.getAudioTracks()[0]?.label || '', camara: state.localStream.getVideoTracks()[0]?.label || '',
       ...(retomada ? { retomada: true } : tarde ? { tarde: true } : {}),
     };
-    const rec = {
-      session, startLocal, recorders: [], worklet: null, canvasTimer: null, stopping: false, tarde,
-      // Tras un relevo el cronómetro sigue contando desde el principio de la grabación.
-      inicioVisible: relevo ? relevo.inicioVisible : startLocal, relevos: relevo ? relevo.numero : 0,
-    };
+    const rec = { session, startLocal, recorders: [], worklet: null, canvasTimer: null, stopping: false, tarde };
     state.rec = rec;
     // Marca de recuperación: si esta página muere grabando, la siguiente podrá ofrecer retomar.
     const marca = () => marcarRecuperacion({ grabando: true, sala: state.room, nombre: state.me.name, sesion: session.id });
     marca();
     rec.marcaTimer = setInterval(marca, 5000);
-    Registro.anotar('grabacion-inicio', { sesion: session.id, resolucion: `${vs.width}x${vs.height}`, fps: vs.frameRate, tarde, retomada, relevo: relevo ? relevo.numero : undefined });
+    Registro.anotar('grabacion-inicio', { sesion: session.id, resolucion: `${vs.width}x${vs.height}`, fps: vs.frameRate, tarde, retomada });
     requestWakeLock();
-    if (!relevo) setRecordingUi('armed');
+    setRecordingUi('armed');
 
     // 1) Cámara + micrófono en alta calidad
     const camStream = new MediaStream([state.localStream.getVideoTracks()[0], state.audio.recDest.stream.getAudioTracks()[0]]);
     const vMime = pickMime('video');
     rec.recorders.push(makeRecorder(camStream, {
       ...base, kind: 'camara', mime: vMime, width: vs.width, height: vs.height, frameRate: vs.frameRate,
-    }, { videoBitsPerSecond: !isIOS && /mp4/i.test(vMime) && res.bitratePc ? res.bitratePc : res.bitrate, audioBitsPerSecond: 256_000 }));
+    }, { videoBitsPerSecond: res.bitrate, audioBitsPerSecond: 256_000 }));
 
     // 2) Audio WAV sin pérdida (con inicio exacto por muestra)
     const wav = new TrackUploader({ ...base, kind: 'audio', format: 'wav', mime: 'audio/wav', sampleRate: state.ctx.sampleRate, channels: 1 });
@@ -859,15 +924,10 @@
     const pcm = { node, sink, uploader: wav, parts: [], samples: 0, total: 0, startedAtServer: null, startCtx: 0, session };
     rec.worklet = pcm;
     node.port.onmessage = (e) => onPcmMessage(pcm, e.data);
-    // En un relevo el WAV nuevo empieza en la misma muestra en que acaba el anterior (el mismo instante del reloj
-    // de audio para los dos), y se le dice cuanto antes: si la orden llegara tarde, faltaría sonido.
-    if (relevo) { pcm.startCtx = relevo.inicioCtx; pcm.relevo = true; node.port.postMessage({ cmd: 'start', at: relevo.inicioCtx }); }
     await wav.start();
-    if (!relevo) {
-      const startCtx = ctxTimeFor(startLocal);
-      pcm.startCtx = startCtx;
-      node.port.postMessage({ cmd: 'start', at: startCtx });
-    }
+    const startCtx = ctxTimeFor(startLocal);
+    pcm.startCtx = startCtx;
+    node.port.postMessage({ cmd: 'start', at: startCtx });
 
     // 3) La llamada (las dos cámaras lado a lado + audio mezclado), como referencia
     if ($('#recordCall').checked) {
@@ -898,7 +958,6 @@
         r.recorder.start(1000);
         r.uploader.anotarInicio(r.startedAtServer);   // queda en el servidor aunque esta página muera
       }
-      rec.iniciada = true;
       setRecordingUi('recording');
       timerLoop();
     }, Math.max(0, wait));
@@ -947,30 +1006,18 @@
     if (msg.type === 'started') {
       // Mismo dominio de reloj que el pitido: el inicio exacto respecto a la hora programada.
       pcm.startedAtServer = pcm.session.startAt + (msg.time - pcm.startCtx) * 1000;
-      // En un relevo debe empezar justo donde se pidió; si no, entre los dos archivos falta ese sonido: que conste.
-      const tardeMs = (msg.time - pcm.startCtx) * 1000;
-      if (pcm.relevo) Registro.anotar(tardeMs > 0.5 ? 'relevo-con-hueco' : 'relevo-sin-hueco', { hueco_ms: Math.round(tardeMs * 10) / 10 });
       pcm.uploader.anotarInicio(pcm.startedAtServer);
     } else if (msg.type === 'data') {
-      if (pcm.cerrado) return;
       pcm.parts.push(msg.samples);
       pcm.samples += msg.samples.length;
       if (pcm.samples >= state.ctx.sampleRate) flushPcm(pcm);   // ~1 s por trozo
     } else if (msg.type === 'stopped') {
-      cerrarPcm(pcm);
+      flushPcm(pcm);
+      const endedAtServer = pcm.startedAtServer + (pcm.total / state.ctx.sampleRate) * 1000;
+      pcm.uploader.finish(finishInfo(pcm.startedAtServer, endedAtServer, pcm.session.beepAt, pcm.endBeepAt));
+      pcm.node.disconnect(); pcm.sink.disconnect();
+      try { state.audio.recBus.disconnect(pcm.node); } catch { /* ya desconectado */ }
     }
-  }
-
-  /** Cierra el WAV: sube lo que quede y lo da por terminado. Una sola vez. */
-  function cerrarPcm(pcm) {
-    if (pcm.cerrado) return;
-    pcm.cerrado = true;
-    flushPcm(pcm);
-    const inicio = pcm.startedAtServer;
-    const endedAtServer = inicio == null ? null : inicio + (pcm.total / state.ctx.sampleRate) * 1000;
-    pcm.uploader.finish(finishInfo(inicio, endedAtServer, pcm.session.beepAt, pcm.endBeepAt));
-    pcm.node.disconnect(); pcm.sink.disconnect();
-    try { state.audio.recBus.disconnect(pcm.node); } catch { /* ya desconectado */ }
   }
 
   function flushPcm(pcm) {
@@ -988,14 +1035,14 @@
     pcm.uploader.push(new Blob([out.buffer], { type: 'application/octet-stream' }));
   }
 
-  function stopRecording(session, { relevo = null } = {}) {
+  function stopRecording(session) {
     const rec = state.rec;
     if (!rec || rec.stopping) return;
     rec.stopping = true;
-    // Una parada normal no debe dejar marca de «se cerró grabando» (en un relevo se sigue grabando: se queda).
+    // Una parada normal no debe dejar marca de «se cerró grabando».
     clearInterval(rec.marcaTimer);
-    if (!relevo) marcarRecuperacion(null);
-    Registro.anotar(relevo ? 'tramo-fin' : 'grabacion-fin', { sesion: session.id });
+    marcarRecuperacion(null);
+    Registro.anotar('grabacion-fin', { sesion: session.id });
     const stopLocal = (session.stopAt || serverNow()) - state.clock.offset;
     // Pitido final: con el inicial permite medir y corregir la deriva entre los relojes de los dispositivos.
     const endBeepLocal = session.endBeepAt ? session.endBeepAt - state.clock.offset : null;
@@ -1006,56 +1053,16 @@
     }
     for (const r of rec.recorders) r.endBeepAt = endBeepAt;
     rec.worklet.endBeepAt = endBeepAt;
-    rec.worklet.node.port.postMessage({ cmd: 'stop', at: relevo ? relevo.inicioCtx : ctxTimeFor(stopLocal) });
-    if (!relevo) setRecordingUi('stopping');
+    rec.worklet.node.port.postMessage({ cmd: 'stop', at: ctxTimeFor(stopLocal) });
+    setRecordingUi('stopping');
     setTimeout(() => {
       for (const r of rec.recorders) if (r.recorder.state !== 'inactive') { r.endedAtServer = serverNow(); r.recorder.stop(); }
       clearInterval(rec.canvasTimer);
-      if (state.rec === rec) state.rec = null;   // en un relevo ya manda el tramo nuevo
-      if (!relevo) {
-        releaseWakeLock();
-        setRecordingUi('idle');
-        toast('Grabación terminada. Subiendo archivos…');
-        revisarGrabacion();
-      }
-      // Si el audio estaba detenido (en el iPad: una llamada, Siri…) el aviso de parada no llega nunca y el WAV
-      // se quedaba sin cerrar. Se le da un momento y se cierra con lo que haya.
-      setTimeout(() => {
-        if (rec.worklet.cerrado) return;
-        Registro.anotar('wav-cerrado-sin-aviso', { audio: state.ctx?.state });
-        cerrarPcm(rec.worklet);
-      }, 3000);
+      state.rec = null;
+      releaseWakeLock();
+      setRecordingUi('idle');
+      toast('Grabación terminada. Subiendo archivos…');
     }, Math.max(0, stopLocal - localNow()));
-  }
-
-  /** ¿Algún archivo de esta página se acerca al tamaño con el que el grabador MP4 de Chrome/Edge cierra la página? */
-  function tocaRelevo(rec) {
-    if (!rec || !rec.iniciada || rec.stopping || state.relevando) return false;
-    return rec.recorders.some((r) => r.uploader.bytesTotal >= RELEVO_BYTES.limite
-      && (RELEVO_BYTES.forzado || (!isIOS && /mp4/i.test(r.recorder.mimeType || r.info.mime || ''))));
-  }
-
-  /**
-   * Relevo de archivos: dentro de un segundo, el tramo en curso se cierra (sin pitido) y en ese mismo instante
-   * empieza otro de la misma grabación, como una retomada. El WAV nuevo empieza en la muestra en que acaba el
-   * anterior: no se pierde sonido ni se repite (no se solapan: el editor no lo admite). La llamada no se toca.
-   */
-  function relevarGrabacion() {
-    const rec = state.rec;
-    if (!tocaRelevo(rec)) return;
-    state.relevando = true;
-    const numero = rec.relevos + 1;
-    const inicioLocal = localNow() + RELEVO_MARGEN_MS;
-    const relevo = { numero, inicioLocal, inicioCtx: ctxTimeFor(inicioLocal), inicioVisible: rec.inicioVisible };
-    Registro.anotar('grabacion-relevo', { sesion: rec.session.id, tramo: numero + 1, mb: Math.round(Math.max(...rec.recorders.map((r) => r.uploader.bytesTotal)) / 2 ** 20) });
-    stopRecording({ ...rec.session, stopAt: inicioLocal + state.clock.offset, endBeepAt: null }, { relevo });
-    startRecording(rec.session, { tarde: true, retomada: true, relevo })
-      .catch((err) => {
-        console.error(err);
-        Registro.anotar('error', { mensaje: `relevo: ${err.message}` });
-        toast(`No se pudo seguir grabando: ${err.message}`, 'error', 15000);
-      })
-      .finally(() => { state.relevando = false; });
   }
 
   function drawComposite(c, canvas) {
@@ -1113,44 +1120,13 @@
     el.classList.remove('on'); void el.offsetWidth; el.classList.add('on');
   }
 
-  /**
-   * ¿La grabación de esta página está saliendo bien? Si la cámara, el micro o un grabador se paran, antes solo
-   * quedaba anotado en el registro: la página seguía diciendo «grabando» y se descubría al editar. Ahora se ve
-   * sobre la imagen propia y, por el estado, sobre la de esta persona en la otra página.
-   */
-  function revisarGrabacion() {
-    const rec = state.rec;
-    const v = state.localStream?.getVideoTracks()[0];
-    const a = state.localStream?.getAudioTracks()[0];
-    const problema = !rec || rec.stopping ? '' : Llamada.problemaDeGrabacion({
-      iniciada: !!rec.iniciada,
-      grabadores: rec.recorders.map((r) => ({ pista: r.info.kind, estado: r.recorder.state })),
-      camara: v ? { estado: v.readyState, sinSenal: v.muted } : null,
-      micro: a ? { estado: a.readyState } : null,
-      audio: state.ctx?.state,
-      discoLibre: state.discoLibre,
-    });
-    if (problema === state.problema) return;
-    state.problema = problema;
-    if (problema) Registro.anotar('grabacion-problema', { problema });
-    else Registro.anotar('grabacion-problema-resuelto', {});
-    const aviso = $('#recAviso');
-    aviso.textContent = problema ? `⚠ ${problema}` : '';
-    aviso.hidden = !problema;
-    if (problema) toast(`⚠ ${problema}`, 'error', 10000);
-    sendStatus();
-  }
-
   function timerLoop() {
     const rec = state.rec;
-    revisarGrabacion();
-    clearTimeout(timerLoop.t);   // uno solo, aunque lo arranquen dos tramos seguidos (relevo)
     if (!rec) { $('#timer').textContent = '00:00:00'; renderRemoteStatus(); renderMarcas(); return; }
-    if (tocaRelevo(rec)) relevarGrabacion();
-    $('#timer').textContent = fmtTime(localNow() - rec.inicioVisible);
+    $('#timer').textContent = fmtTime(localNow() - rec.startLocal);
     renderRemoteStatus();
     renderMarcas();
-    timerLoop.t = setTimeout(timerLoop, 250);
+    setTimeout(timerLoop, 250);
   }
 
   // ------------------------------------------------------------------ marcas en vivo
@@ -1159,7 +1135,7 @@
   // propuestas de corte y en guías del proyecto. En el PC, también con las teclas C y B.
   async function marcar(tipo) {
     if (!state.rec || state.rec.stopping) return;
-    const cuerpo = { tipo, from: state.tramoId || state.me.id, hora: serverNow() };
+    const cuerpo = { tipo, from: state.me.id, hora: serverNow() };
     if (tipo === 'corte') cuerpo.accion = state.corteAbierto ? 'cerrar' : 'abrir';
     try {
       const r = await fetch(`/api/rooms/${encodeURIComponent(state.room)}/marca`, {
@@ -1205,7 +1181,23 @@
     // Por internet la subida puede ir más lenta que la grabación: lo pendiente queda a salvo en el dispositivo.
     const pending = state.uploaders.filter((u) => !u.finished).reduce((a, u) => a + (u.bytesTotal - u.bytesAcked), 0);
     const warn = $('#uploadWarning');
-    if (pending > 8 * 1024 * 1024 || (!state.rec && state.uploaders.some((u) => !u.finished))) {
+    // En Edge y Chrome una pista en MP4 no puede pasar de 4 GB (la página se cierra). Ya graban en WebM; si alguno
+    // solo supiera MP4, se avisa antes de llegar.
+    const grande = state.rec && state.uploaders.filter((u) => !u.finished).sort((a, b) => b.bytesTotal - a.bytesTotal)[0];
+    const limite = grande ? Llamada.avisoDeLimite({
+      bytes: grande.bytesTotal, segundos: (localNow() - state.rec.startLocal) / 1000,
+      mp4: (grande.info.mime || '').includes('mp4'), chromium: esChromium,
+    }) : '';
+    if (limite && !renderUploads.limiteAnotado) {
+      renderUploads.limiteAnotado = true;
+      Registro.anotar('limite-4gb-cerca', { pista: grande.info.kind, mb: Math.round(grande.bytesTotal / 1048576) });
+      toast(limite, 'warn', 15000);
+    }
+    if (!state.rec) renderUploads.limiteAnotado = false;
+    if (limite) {
+      warn.hidden = false;
+      warn.textContent = limite;
+    } else if (pending > 8 * 1024 * 1024 || (!state.rec && state.uploaders.some((u) => !u.finished))) {
       warn.hidden = false;
       warn.textContent = state.rec
         ? `Pendiente de subir: ${fmtBytes(pending)}. Tu conexión sube más despacio de lo que grabas; no pasa nada, se guarda en este dispositivo y se terminará de subir al acabar.`
@@ -1257,7 +1249,7 @@
     if (!state.room) return;
     fetch(`/api/rooms/${encodeURIComponent(state.room)}/status`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: state.me.id, status: { recording: !!state.rec, uploads: uploadSummary(state.uploaders), mic: state.micEstado, problema: state.problema || undefined } }),
+      body: JSON.stringify({ from: state.me.id, status: { recording: !!state.rec, uploads: uploadSummary(state.uploaders), mic: state.micEstado } }),
     }).catch(() => {});
   }
 
@@ -1270,11 +1262,9 @@
       msGrabando: state.rec ? localNow() - state.rec.startLocal : 0,
     });
     const rec = $('#remoteRec');
-    // Si su página dice que algo de su grabación va mal (cámara parada…), eso manda sobre el «● REC».
-    const problema = st && typeof st.problema === 'string' ? st.problema.slice(0, 80) : '';
-    rec.hidden = !indicador && !problema;
-    rec.className = `rec-otro ${problema ? 'no-graba' : indicador || ''}`;
-    rec.textContent = problema ? `⚠ ${problema}` : indicador === 'graba' ? '● REC' : '⚠ NO ESTÁ GRABANDO';
+    rec.hidden = !indicador;
+    rec.className = `rec-otro ${indicador || ''}`;
+    rec.textContent = indicador === 'graba' ? '● REC' : '⚠ NO ESTÁ GRABANDO';
     if (indicador === 'no-graba' && !renderRemoteStatus.avisado) {
       renderRemoteStatus.avisado = true;
       Registro.anotar('otro-no-graba', { nombre: state.remote?.name });
@@ -1381,8 +1371,6 @@
       $('#btnMute').classList.toggle('active', !t.enabled);
     });
     document.addEventListener('visibilitychange', () => {
-      // El navegador suelta el bloqueo de pantalla al ocultarse la página: al volver se pide otra vez.
-      if (!document.hidden && state.rec) requestWakeLock();
       if (document.hidden && state.rec && isIOS) toast('En iPad no salgas de Safari mientras grabas: la cámara se detiene.', 'warn');
     });
     $('#btnCorte').addEventListener('click', () => marcar('corte'));

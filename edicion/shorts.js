@@ -20,6 +20,9 @@ const YT = require('./youtube.js');
 const { fuenteGruesa } = require('./rotulos.js');
 
 const existe = (p) => { try { fs.accessSync(p); return true; } catch { return false; } };
+// Lo más largo de un short. Era 60 s (el límite de YouTube Shorts de antes); YouTube, TikTok e Instagram aceptan ya
+// verticales más largos, y 90 s deja contar una historia entera con su remate (lo pidió Jose el 2026-11-09).
+const MAXIMO_S = 90;
 
 /*
  * La receta vertical de [desde, hasta) segundos del vídeo final. `aspectos`: { idClip: ancho/alto } de
@@ -56,7 +59,7 @@ function recetaVertical(final, desde, hasta, { ancho = 1080, alto = 1920, aspect
  * Ajusta [a, b] para empezar y acabar en una frase (o en una pausa), sin pasar de `maximo` segundos.
  * `palabras`: las del vídeo final ({ w, ini, fin }).
  */
-function ajustarAFrases(palabras, a, b, { maximo = 60, holgura = 6 } = {}) {
+function ajustarAFrases(palabras, a, b, { maximo = MAXIMO_S, holgura = 6 } = {}) {
   const corte = (i) => i === 0 || /[.?!…]$/.test(palabras[i - 1].w) || palabras[i].ini - palabras[i - 1].fin >= 0.6;
   // Inicio: el principio de frase más cercano a `a`, antes (hasta `holgura`) o poco después (2 s): mejor
   // un poco más de contexto que empezar con la idea a medias.
@@ -91,7 +94,7 @@ function ajustarAFrases(palabras, a, b, { maximo = 60, holgura = 6 } = {}) {
  * { frase, segundos } (empieza en esa frase). Si no hay ninguna, uno por cada ★ (`momentos`: segundos
  * del vídeo final), con lo de antes de la marca (lo bueno ya había pasado al pulsar). Devuelve { rangos, avisos }.
  */
-function rangosDeShorts({ entradas, momentos, palabras, total, antes = 40, despues = 8, maximo = 60 }) {
+function rangosDeShorts({ entradas, momentos, palabras, total, antes = 40, despues = 8, maximo = MAXIMO_S }) {
   const reloj = (x) => String(x).split(':').map(Number).reduce((s, v) => s * 60 + v, 0);
   const avisos = [];
   const rangos = [];

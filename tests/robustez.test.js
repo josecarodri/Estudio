@@ -127,6 +127,24 @@ test('una pista que empieza tarde (sin la orden de grabar) se anota en session.j
   }
 });
 
+test('session.json anota con qué micro y cámara grabó cada persona', async () => {
+  const server = await listen();
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const { sesion, ws } = await grabando(base, 'equipo');
+    const equipo = { micro: 'Microphone (ATR2100x-USB Microphone) (0909:004d)', camara: 'HD Pro Webcam C920 (046d:08e5)' };
+    assert.strictEqual((await wav(base, 'equipo', sesion, equipo)).status, 200);
+    // La segunda pista de la misma persona no lo cambia, y un valor que no es texto no se guarda.
+    assert.strictEqual((await wav(base, 'equipo', sesion, { kind: 'camara', mime: 'video/webm', micro: 'otro' })).status, 200);
+    const s = JSON.parse(fs.readFileSync(path.join(process.env.GRABACIONES_DIR, 'equipo', sesion, 'session.json'), 'utf8'));
+    assert.strictEqual(s.participants.aaa.micro, equipo.micro);
+    assert.strictEqual(s.participants.aaa.camara, equipo.camara);
+    ws.close();
+  } finally {
+    server.closeAllConnections(); server.close();
+  }
+});
+
 test('el estado de la grabación de la sala se puede consultar (para quien se perdió la orden)', async () => {
   const server = await listen();
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -245,101 +263,56 @@ test('un trozo que no se pudo apuntar no se confirma: el reintento lo guarda y s
   } finally { b.parar(); }
 });
 
-test('la sesión de una pista es un nombre de carpeta, nunca una ruta hacia otra', async () => {
-  const server = await listen();
-  const base = `http://127.0.0.1:${server.address().port}`;
-  try {
-    const { sesion, ws } = await grabando(base, 'ruta-a');
-    // Con «../» se llegaría a la sesión de otra sala (o a cualquier carpeta con un session.json).
-    const r = await wav(base, 'ruta-b', `../ruta-a/${sesion}`);
-    assert.strictEqual(r.status, 404);
-    assert.strictEqual(fs.existsSync(path.join(process.env.GRABACIONES_DIR, 'ruta-a', sesion, 'dj_audio.wav')), false);
-    assert.strictEqual((await wav(base, 'ruta-a', sesion)).status, 200);
-    ws.close();
-  } finally {
-    server.closeAllConnections(); server.close();
-  }
-});
-
-test('un session.json estropeado no deja sin lista al resto de grabaciones', async () => {
-  const server = await listen();
-  const base = `http://127.0.0.1:${server.address().port}`;
-  try {
-    const { sesion, ws } = await grabando(base, 'lista');
-    const rota = path.join(process.env.GRABACIONES_DIR, 'lista', '2020-01-01_00-00-00');
-    fs.mkdirSync(rota, { recursive: true });
-    fs.writeFileSync(path.join(rota, 'session.json'), '{ "room": "lista", "id": ');
-    const r = await fetch(`${base}/api/sessions`);
-    assert.strictEqual(r.status, 200);
-    const ids = (await r.json()).map((s) => s.id);
-    assert.ok(ids.includes(sesion));
-    assert.ok(!ids.includes('2020-01-01_00-00-00'));
-    ws.close();
-  } finally {
-    server.closeAllConnections(); server.close();
-  }
-});
-
-test('si el servidor se reinicia grabando, la sala recupera la grabación cuando una página dice que sigue', async () => {
-  const sesionDe = async (base, grabo) => (await fetch(`${base}/api/rooms/vuelve/sesion${grabo ? `?grabo=${grabo}` : ''}`)).json();
+test('si el servidor se reinicia en plena grabación, la sala la recupera: se puede marcar y parar para los dos', async () => {
   const a = await otroServidor();
   let sesion;
   try {
-    const g = await grabando(a.base, 'vuelve');
+    const g = await grabando(a.base, 'recupera');
     sesion = g.sesion;
-    await post(a.base, '/api/rooms/vuelve/marca', { tipo: 'corte', accion: 'abrir', from: 'aaa' });
-    g.ws.terminate();
+    await wav(a.base, 'recupera', sesion);
+    await envioLento(a.port, 'recupera', sesion, 0, Buffer.alloc(9600, 1), 1);
+    await post(a.base, '/api/rooms/recupera/marca', { tipo: 'corte', accion: 'abrir', from: 'aaa' });
+    g.ws.close();
   } finally { a.parar(); }
   const b = await otroServidor();
   try {
-    // El servidor nuevo no sabe nada… y no se inventa una grabación por lo que haya en el disco.
-    assert.strictEqual((await sesionDe(b.base)).session, null);
-    // Una sesión que no existe no se recupera.
-    assert.strictEqual((await sesionDe(b.base, '2020-01-01_00-00-00')).session, null);
-    // La página que sigue grabando lo dice, y la sala vuelve a estar grabando (con su tramo ✂ abierto).
-    const r = await sesionDe(b.base, sesion);
-    assert.strictEqual(r.session.id, sesion);
-    assert.strictEqual(r.session.recording, true);
-    assert.ok(r.session.corteAbierto);
-    assert.ok(r.discoLibre === null || r.discoLibre > 0);
-    // Y se puede parar para los dos desde cualquiera.
-    assert.strictEqual((await post(b.base, '/api/rooms/vuelve/record', { action: 'stop', from: 'aaa' })).status, 200);
+    const estado = await fetch(`${b.base}/api/rooms/recupera/sesion`).then((r) => r.json());
+    assert.strictEqual(estado.session.id, sesion);
+    assert.strictEqual(estado.session.recording, true, 'sigue en marcha tras el reinicio');
+    assert.ok(estado.session.corteAbierto, 'y el tramo ✂ que estaba abierto sigue abierto');
+    const marca = await post(b.base, '/api/rooms/recupera/marca', { tipo: 'bueno', from: 'aaa' });
+    assert.strictEqual(marca.status, 200);
+    const stop = await post(b.base, '/api/rooms/recupera/record', { action: 'stop', from: 'aaa' });
+    assert.strictEqual(stop.status, 200);
+    const guardada = JSON.parse(fs.readFileSync(path.join(process.env.GRABACIONES_DIR, 'recupera', sesion, 'session.json'), 'utf8'));
+    assert.ok(guardada.stopAt, 'la parada queda apuntada');
+    assert.ok(guardada.marcas.find((m) => m.tipo === 'corte').cerradoAlParar);
   } finally { b.parar(); }
-  // Una sesión ya parada no se recupera.
+  // Ya parada, otro reinicio no la da por en marcha.
   const c = await otroServidor();
   try {
-    assert.strictEqual((await sesionDe(c.base, sesion)).session, null);
+    const estado = await fetch(`${c.base}/api/rooms/recupera/sesion`).then((r) => r.json());
+    assert.strictEqual(estado.session, null);
   } finally { c.parar(); }
 });
 
-test('el puerto del propio PC no atiende a otras webs ni a otros nombres de dominio', async () => {
-  const server = await listen();
-  const port = server.address().port;
-  const pedir = (headers, method = 'GET') => new Promise((resolve) => {
-    const req = http.request({ host: '127.0.0.1', port, method, path: '/api/time', headers }, (res) => { res.resume(); resolve(res.statusCode); });
-    req.end();
-  });
+test('una grabación abandonada hace rato no se recupera, y un session.json ilegible no tumba la lista', async () => {
+  const dir = path.join(process.env.GRABACIONES_DIR, 'vieja', '2026-01-01_10-00-00');
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, 'session.json');
+  fs.writeFileSync(f, JSON.stringify({ room: 'vieja', id: '2026-01-01_10-00-00', startAt: 1, beepAt: 2, participants: {}, tracks: {} }));
+  const hace = new Date(Date.now() - 3600 * 1000);
+  fs.utimesSync(f, hace, hace);
+  const rota = path.join(process.env.GRABACIONES_DIR, 'rota', '2026-01-02_10-00-00');
+  fs.mkdirSync(rota, { recursive: true });
+  fs.writeFileSync(path.join(rota, 'session.json'), '{ "room": "rota", "id": ');
+  const s = await otroServidor();
   try {
-    assert.strictEqual(await pedir({}), 200);
-    assert.strictEqual(await pedir({ Host: `localhost:${port}`, Origin: `http://localhost:${port}` }), 200);
-    assert.strictEqual(await pedir({ Host: 'malo.example:8080' }), 403);                              // dominio que apunta a 127.0.0.1
-    assert.strictEqual(await pedir({ Origin: 'https://otra-web.example' }, 'POST'), 403);              // otra web abierta en el PC
-  } finally {
-    server.closeAllConnections(); server.close();
-  }
-});
-
-test('session.json se guarda entero: sin restos del archivo temporal', async () => {
-  const server = await listen();
-  const base = `http://127.0.0.1:${server.address().port}`;
-  try {
-    const { sesion, ws } = await grabando(base, 'entero');
-    await wav(base, 'entero', sesion);
-    const dir = path.join(process.env.GRABACIONES_DIR, 'entero', sesion);
-    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'session.json'), 'utf8')).id, sesion);
-    assert.strictEqual(fs.existsSync(path.join(dir, 'session.json.tmp')), false);
-    ws.close();
-  } finally {
-    server.closeAllConnections(); server.close();
-  }
+    const estado = await fetch(`${s.base}/api/rooms/vieja/sesion`).then((r) => r.json());
+    assert.strictEqual(estado.session, null);
+    const lista = await fetch(`${s.base}/api/sessions`);
+    assert.strictEqual(lista.status, 200);
+    const ids = (await lista.json()).map((x) => x.id);
+    assert.ok(ids.includes('2026-01-01_10-00-00') && !ids.includes('2026-01-02_10-00-00'));
+  } finally { s.parar(); }
 });

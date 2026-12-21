@@ -155,27 +155,91 @@ test('micro: el aviso propio dice qué hacer; el del otro, de quién es', () => 
   assert.strictEqual(L.avisoDeMicro(null, { nombre: 'DJ' }), '');
 });
 
-test('problemaDeGrabacion: avisa si la cámara, el micro o un grabador se paran', () => {
-  const bien = {
-    iniciada: true, grabadores: [{ pista: 'camara', estado: 'recording' }, { pista: 'llamada', estado: 'recording' }],
-    camara: { estado: 'live', sinSenal: false }, micro: { estado: 'live' }, audio: 'running', discoLibre: 100 * 2 ** 30,
-  };
-  assert.strictEqual(L.problemaDeGrabacion(bien), '');
-  assert.match(L.problemaDeGrabacion({ ...bien, camara: { estado: 'ended' } }), /cámara se ha detenido/);
-  assert.match(L.problemaDeGrabacion({ ...bien, micro: { estado: 'ended' } }), /micrófono/);
-  assert.match(L.problemaDeGrabacion({ ...bien, grabadores: [{ pista: 'camara', estado: 'inactive' }] }), /dejado de grabarse/);
-  assert.match(L.problemaDeGrabacion({ ...bien, audio: 'suspended' }), /audio/);
-  assert.match(L.problemaDeGrabacion({ ...bien, camara: { estado: 'live', sinSenal: true } }), /no da imagen/);
-  assert.match(L.problemaDeGrabacion({ ...bien, discoLibre: 2 ** 30 }), /disco/);
-  // Durante la cuenta atrás los grabadores aún no han arrancado: no es un problema.
-  assert.strictEqual(L.problemaDeGrabacion({ ...bien, iniciada: false, grabadores: [{ pista: 'camara', estado: 'inactive' }] }), '');
-  // Sin dato del disco no se avisa.
-  assert.strictEqual(L.problemaDeGrabacion({ ...bien, discoLibre: null }), '');
+test('vigilancia de la llamada: se rehace si lleva el plazo sin conectar, pero no sin sala ni con el otro ausente', () => {
+  const base = { msSinConectar: 25000, esperaMs: 20000, otroAusente: false, salaConectada: true };
+  assert.strictEqual(L.alVigilarLlamada({ ...base, estadoPc: 'connected' }), 'bien');
+  // La oferta se perdió: las dos páginas se quedan en «new» para siempre si nadie hace nada.
+  assert.strictEqual(L.alVigilarLlamada({ ...base, estadoPc: 'new' }), 'rehacer');
+  assert.strictEqual(L.alVigilarLlamada({ ...base, estadoPc: 'connecting' }), 'rehacer');
+  assert.strictEqual(L.alVigilarLlamada({ ...base, estadoPc: 'failed' }), 'rehacer');
+  assert.strictEqual(L.alVigilarLlamada({ ...base, estadoPc: 'disconnected', msSinConectar: 8000 }), 'esperar', 'un corte breve se recupera solo');
+  assert.strictEqual(L.alVigilarLlamada({ ...base, estadoPc: 'failed', otroAusente: true }), 'esperar');
+  assert.strictEqual(L.alVigilarLlamada({ ...base, estadoPc: 'failed', salaConectada: false }), 'esperar');
+  // Tras un intento fallido se espera más (lo dobla quien llama).
+  assert.strictEqual(L.alVigilarLlamada({ ...base, estadoPc: 'connecting', esperaMs: 40000 }), 'esperar');
 });
 
-test('avisoDeEspacio: solo avisa si falta sitio para un episodio', () => {
-  assert.strictEqual(L.avisoDeEspacio({ discoLibre: 200 * 2 ** 30, propio: { quota: 100 * 2 ** 30, usage: 0 } }), '');
-  assert.match(L.avisoDeEspacio({ discoLibre: 5 * 2 ** 30 }), /quedan 5,0 GB/);
-  assert.match(L.avisoDeEspacio({ discoLibre: null, propio: { quota: 12 * 2 ** 30, usage: 9 * 2 ** 30 } }), /poco sitio/);
-  assert.strictEqual(L.avisoDeEspacio({ discoLibre: null, propio: undefined }), '');
+test('límite de 4 GB del MP4 en Edge/Chrome: se avisa con tiempo, y no en el iPad ni grabando en WebM', () => {
+  const GB = 2 ** 30;
+  const base = { mp4: true, chromium: true, segundos: 47 * 60 };
+  assert.strictEqual(L.avisoDeLimite({ ...base, bytes: 3 * GB }), '', 'a 3 GB aún no');
+  const aviso = L.avisoDeLimite({ ...base, bytes: 3.4 * GB });
+  assert.match(aviso, /lleva 3,4 GB/);
+  assert.match(aviso, /quedan unos 8 min/);
+  assert.match(aviso, /Detener y vuelvan a Grabar/);
+  assert.strictEqual(L.avisoDeLimite({ ...base, bytes: 3.9 * GB, chromium: false }), '', 'Safari (el iPad) no tiene ese límite');
+  assert.strictEqual(L.avisoDeLimite({ ...base, bytes: 3.9 * GB, mp4: false }), '');
+  assert.match(L.avisoDeLimite({ mp4: true, chromium: true, bytes: 3.9 * GB, segundos: 0 }), /4 GB\. Cuando/, 'sin ritmo no se dice cuánto queda');
+});
+
+test('micro y cámara de la última vez: por id, o por nombre si el navegador cambió el id', () => {
+  const lista = [
+    { deviceId: 'default', label: 'Predeterminado - Microphone (HD Pro Webcam C920)' },
+    { deviceId: 'w1', label: 'Microphone (HD Pro Webcam C920)' },
+    { deviceId: 'a1', label: 'Microphone (ATR2100x-USB Microphone)' },
+  ];
+  assert.strictEqual(L.dispositivoGuardado({ id: 'a1', etiqueta: 'x' }, lista), 'a1');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'viejo', etiqueta: 'Microphone (ATR2100x-USB Microphone)' }, lista), 'a1');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'viejo', etiqueta: 'Predeterminado - Microphone (ATR2100x-USB Microphone)' }, lista), 'a1');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'default', etiqueta: '' }, lista), null, 'el alias «default» no cuenta: sigue al de Windows');
+  assert.strictEqual(L.dispositivoGuardado({ id: 'viejo', etiqueta: 'Micro desconectado' }, lista), null);
+  assert.strictEqual(L.dispositivoGuardado(null, lista), null);
+  assert.strictEqual(L.dispositivoGuardado({ id: 'a1' }, []), null, 'sin permiso aún no hay lista');
+});
+
+test('micro de webcam: se avisa si hay otro mejor conectado', () => {
+  assert.ok(L.esMicroDeWebcam('Microphone (HD Pro Webcam C920) (046d:08e5)'));
+  assert.ok(L.esMicroDeWebcam('Predeterminado - Micrófono (Logitech BRIO)'));
+  assert.ok(L.esMicroDeWebcam('Microphone (Razer Kiyo)'));
+  assert.ok(!L.esMicroDeWebcam('Microphone (ATR2100x-USB Microphone) (0909:004d)'));
+  assert.ok(!L.esMicroDeWebcam('Microphone (Realtek(R) Audio)'));
+  assert.ok(!L.esMicroDeWebcam('Micrófono del iPad'));
+  const otros = ['Predeterminado - Microphone (HD Pro Webcam C920)', 'Microphone (HD Pro Webcam C920)', 'Microphone (ATR2100x-USB Microphone)'];
+  assert.match(L.avisoDeMicroWebcam('Microphone (HD Pro Webcam C920)', otros), /webcam.*Elige «Microphone \(ATR2100x-USB Microphone\)»/);
+  assert.strictEqual(L.avisoDeMicroWebcam('Microphone (ATR2100x-USB Microphone)', otros), '');
+  assert.strictEqual(L.avisoDeMicroWebcam('Microphone (HD Pro Webcam C920)', ['Microphone (HD Pro Webcam C920)']), '', 'si no hay otro, no se avisa');
+});
+test('micro recomendado: el predeterminado de Windows si no es integrado; si no, uno externo; nunca la webcam', () => {
+  const lista = [
+    'Microphone (HD Pro Webcam C920) (046d:08e5)',
+    'Microphone (Realtek(R) Audio)',
+    'Predeterminado - Microphone (ATR2100x-USB Microphone) (0909:004d)',
+    'Comunicaciones - Microphone (ATR2100x-USB Microphone) (0909:004d)',
+    'Microphone (ATR2100x-USB Microphone) (0909:004d)',
+  ];
+  assert.strictEqual(L.mejorMicro(lista), 'Microphone (ATR2100x-USB Microphone) (0909:004d)');
+  // El caso de la captura: la lista de Edge en el PC. El aviso recomienda el ATR2100x, no el Realtek.
+  assert.match(L.avisoDeMicroWebcam(lista[0], lista), /Elige «Microphone \(ATR2100x-USB Microphone\) \(0909:004d\)»/);
+  // Sin alias de predeterminado: el externo antes que el integrado, en cualquier orden.
+  assert.strictEqual(L.mejorMicro(['Microphone (Realtek(R) Audio)', 'Microphone (Yeti Stereo Microphone)']), 'Microphone (Yeti Stereo Microphone)');
+  // Si el predeterminado es el integrado y hay uno externo, el externo.
+  assert.strictEqual(L.mejorMicro(['Predeterminado - Microphone (Realtek(R) Audio)', 'Microphone (Realtek(R) Audio)', 'Microphone (ATR2100x-USB Microphone)']), 'Microphone (ATR2100x-USB Microphone)');
+  // Solo el integrado: mejor que la webcam.
+  assert.strictEqual(L.mejorMicro(['Microphone (HD Pro Webcam C920)', 'Microphone (Realtek(R) Audio)']), 'Microphone (Realtek(R) Audio)');
+  assert.strictEqual(L.mejorMicro(['Microphone (HD Pro Webcam C920)']), null);
+});
+
+test('primera vez sin nada guardado: el predeterminado de Windows, y la lista sin alias repetidos', () => {
+  const micros = [
+    { deviceId: 'default', label: 'Predeterminado - Microphone (ATR2100x-USB Microphone) (0909:004d)' },
+    { deviceId: 'communications', label: 'Comunicaciones - Microphone (ATR2100x-USB Microphone) (0909:004d)' },
+    { deviceId: 'w1', label: 'Microphone (HD Pro Webcam C920) (046d:08e5)' },
+    { deviceId: 'r1', label: 'Microphone (Realtek(R) Audio)' },
+    { deviceId: 'a1', label: 'Microphone (ATR2100x-USB Microphone) (0909:004d)' },
+  ];
+  assert.strictEqual(L.microPredeterminado(micros), 'a1');
+  assert.strictEqual(L.microPredeterminado([{ deviceId: 'default', label: 'Predeterminado - Microphone (HD Pro Webcam C920)' }, micros[2]]), null, 'si el predeterminado es la webcam, no se fuerza');
+  assert.strictEqual(L.microPredeterminado([{ deviceId: '', label: '' }]), null, 'sin permiso aún no hay nombres');
+  assert.deepStrictEqual(L.sinAlias(micros).map((d) => d.deviceId), ['w1', 'r1', 'a1']);
+  assert.deepStrictEqual(L.sinAlias([micros[0]]).map((d) => d.deviceId), ['default'], 'si solo hay alias, se deja');
 });
